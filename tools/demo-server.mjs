@@ -390,7 +390,17 @@ function demoInventoryItems(base) {
         volumeMl, tare, density, densitySource, densityFullG, densityEmptyG, densityVolumeMl, densityWarn,
       };
     }).sort((a, b) => (a.volumeMl || 1e9) - (b.volumeMl || 1e9));
-    const defaultMl = it.bottleL > 0 ? Math.round(it.bottleL * 1000) : 0;
+    // Объёмы для кнопок: из Описи + все конкретные объёмы строк «Тары».
+    // Ноль (通用-строка) в список не попадает.
+    const vols = [];
+    if (it.bottleL > 0) vols.push(Math.round(Number(it.bottleL) * 1000));
+    if (it.unit !== 'г' && it.volume > 0) vols.push(Math.round(Number(it.volume)));
+    raw.forEach(v => { if (Number(v.volumeMl) > 0) vols.push(Math.round(Number(v.volumeMl))); });
+    const tareVolumes = Array.from(new Set(vols.filter(v => v > 0))).sort((a, b) => b - a);
+    let defaultMl = it.bottleL > 0 ? Math.round(it.bottleL * 1000) : 0;
+    if (tareVolumes.length && (!(defaultMl > 0) || tareVolumes.indexOf(defaultMl) === -1)) {
+      defaultMl = tareVolumes[0];
+    }
     const sel = demoPickTare(variants, defaultMl);
     return Object.assign({}, it, {
       tare: sel ? sel.tare : 0,
@@ -401,6 +411,7 @@ function demoInventoryItems(base) {
       densityVolumeMl: sel ? sel.densityVolumeMl : 0,
       densityWarn: sel ? sel.densityWarn : '',
       tareVariants: variants,
+      tareVolumes: tareVolumes,
     });
   });
 }
@@ -420,6 +431,19 @@ function demoInventory() {
         { volumeMl: 500, tare: 380, fullG: 850 },
         { volumeMl: 700, tare: 402, fullG: 1058 },
         { volumeMl: 1000, tare: 520, fullG: 1470 },
+      ] },
+    // Реальный кейс: в «Таре» только 1 л и 0,75 — ровно две кнопки, без 0,2.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джим Бим', unit: 'мл', volume: 1000, bottleL: 1, noVolume: false,
+      tareVariants: [
+        { volumeMl: 1000, tare: 520, fullG: 1470 }, // 0,95
+        { volumeMl: 750, tare: 430, fullG: 1135 },  // 0,94
+      ] },
+    // Объёмов нет ни в Описи, ни в «Таре» — переключателя быть не должно.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Виски Без Объёма', unit: 'мл', volume: 0, bottleL: 0, noVolume: false },
+    // Пять объёмов: показываем 4 + «ещё», полный список по «ещё».
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Виски Пять Объёмов', unit: 'мл', volume: 0, bottleL: 0, noVolume: false,
+      tareVariants: [
+        { volumeMl: 1000 }, { volumeMl: 750 }, { volumeMl: 700 }, { volumeMl: 500 }, { volumeMl: 375 },
       ] },
     // Перепутаны колонки: (2800 − 402) / 700 = 3,426 — вне 0,70–1,60 → предупреждение.
     { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Бурбон Перепутано', unit: 'мл', volume: 700, tare: 402, fullG: 2800, bottleL: 0.7, noVolume: false },

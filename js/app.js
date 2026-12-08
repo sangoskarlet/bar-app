@@ -3443,17 +3443,32 @@ function screenInvItems(category, kind) {
  * ===================================================================== */
 function screenInvCount(item, prefill = null) {
   const isPiece = item.unit === 'шт';
-  // Объём по умолчанию: K (bottleL) или старый E (volume, мл). 0 — объёма нет.
-  const defaultL = item.bottleL > 0 ? Number(item.bottleL)
-    : (item.volume > 0 ? Math.round((item.volume / 1000) * 1000) / 1000 : 0);
-  // Штуки объём не имеют. «Объём не применяется» — разливное и порционное.
-  // «мл» без объёма — переключатель показываем, но без предвыбранного значения.
-  const volumeAllowed = !isPiece && item.noVolume !== true && (item.unit === 'мл' || defaultL > 0);
   const volumeUnit = item.unit === 'г' ? 'кг' : 'л';
   // Варианты тары из «Тары»: строка на каждый объём, volumeMl = 0 —
   //通用-строка «любой объём». Плотность посчитана сервером для каждой
   // строки; клиент только выбирает нужную строку по объёму.
   const tareVariants = Array.isArray(item.tareVariants) ? item.tareVariants : [];
+  // Список объёмов — ТОЛЬКО из данных: объём из Описи + все конкретные
+  // объёмы активных строк «Тары». Никакого захардкоженного 1/0,7/0,5/0,2.
+  const ownVolumes = [];
+  if (!isPiece && item.bottleL > 0) ownVolumes.push(Math.round(Number(item.bottleL) * 1000));
+  if (!isPiece && item.unit !== 'г' && item.volume > 0) ownVolumes.push(Math.round(Number(item.volume)));
+  const tareVolumes = Array.isArray(item.tareVolumes) ? item.tareVolumes : [];
+  const allVolumeMl = Array.from(new Set(ownVolumes.concat(tareVolumes)
+    .map(v => Math.round(Number(v)))
+    .filter(v => v > 0))).sort((a, b) => b - a);
+  let defaultL = item.bottleL > 0 ? Number(item.bottleL)
+    : (item.volume > 0 ? Math.round((item.volume / 1000) * 1000) / 1000 : 0);
+  // Объём из Описи мог не попасть в список (например, там только 1 л и 0,75):
+  // выбираем самый большой из фактических, чтобы расчёт был валиден сразу.
+  if (allVolumeMl.length &&
+      (defaultL <= 0 || !allVolumeMl.some(v => Math.abs(v / 1000 - defaultL) < 1e-9))) {
+    defaultL = allVolumeMl[0] / 1000;
+  }
+  // Штуки и «объём не применяется» — без переключателя. Если объёмов нет
+  // вообще — тоже: пишем «объём не задан» и не считаем по объёму/весу.
+  const volumeAllowed = !isPiece && item.noVolume !== true && allVolumeMl.length > 0;
+  const weightAllowed = !isPiece && item.noVolume !== true && allVolumeMl.length > 0;
   const numOr0 = v => (Number(v) > 0 ? Number(v) : 0);
   /** «расчётная: 1058 − 402 на 700 мл», «ручная», «справочная». */
   function densitySourceText(v) {
@@ -3473,7 +3488,7 @@ function screenInvCount(item, prefill = null) {
   if (!isPiece) {
     if (volumeAllowed) modes.push('bottle');
     modes.push('ml');
-    modes.push('weight');
+    if (weightAllowed) modes.push('weight');
   }
   const defaultMode = isPiece ? 'qty' : (volumeAllowed && defaultL > 0 ? 'bottle' : 'ml');
   const state = {
@@ -3483,6 +3498,7 @@ function screenInvCount(item, prefill = null) {
     openMode: 'ml',      // как вводим остаток: 'ml' | 'openWeight'
     weight: '',          // «По весу», граммы (общий вес бутылки на весах)
     volumeL: defaultL > 0 ? defaultL : null,
+    volumesExpanded: false, // «ещё» для >4 объёмов
     parties: [],         // добавленные партии: {kind, volumeL, full, openMl, weight, ml}
   };
   const byBottle = () => state.mode === 'bottle' && state.volumeL !== null && state.volumeL > 0;
@@ -3727,21 +3743,54 @@ function screenInvCount(item, prefill = null) {
   const volLabel = h('p', { class: 'label' }, 'Объём закрытой бутылки');
   const volBox = h('div', { class: 'chips inv-volume' });
   const volHint = h('p', { class: 'muted inv-volume-hint' });
+  const noVolumeHint = h('p', { class: 'hint left inv-no-volume' },
+    item.noVolume === true
+      ? 'объём не применяется'
+      : 'объём не задан — укажите объём в Описи или добавьте строку в «Тару»');
+  const VOLUME_CHIPS_MAX = 4;
   function volumeOptions() {
-    const base = [1, 0.7, 0.5];
-    if (defaultL > 0 && !base.some(v => Math.abs(v - defaultL) < 1e-9)) base.push(defaultL);
-    return base.sort((a, b) => b - a);
+    return state.volumesExpanded ? allVolumeMl : allVolumeMl.slice(0, VOLUME_CHIPS_MAX);
   }
   function drawVolume() {
-    volBox.replaceChildren(...volumeOptions().map(v => h('button', {
-      class: 'chip' + (state.volumeL !== null && Math.abs(state.volumeL - v) < 1e-9 ? ' on' : ''),
-      onclick: () => { state.volumeL = v; drawVolume(); drawFields(); update(); },
-    }, `${volumeText(v)} ${volumeUnit}`)));
-    volHint.textContent = defaultL > 0
-      ? `В Описи: ${volumeText(defaultL)} ${volumeUnit}. Если бутылка другая — выберите объём, итог пересчитается.`
-      : (state.volumeL === null
-        ? 'В Описи объём не задан. Выберите объём, если считаете закрытыми бутылками; иначе введите общее количество.'
-        : 'Объём выбран вручную: в Описи он не задан.');
+    const all = allVolumeMl;
+    if (!all.length) {
+      volBox.replaceChildren();
+      volBox.classList.add('hidden');
+      volHint.textContent = item.noVolume === true
+        ? 'объём не применяется'
+        : 'объём не задан — укажите объём в Описи или добавьте строку в «Тару»';
+      return;
+    }
+    if (all.length === 1) {
+      // Один объём — кнопка не нужна, только подпись.
+      volBox.replaceChildren();
+      volBox.classList.add('hidden');
+      volHint.textContent = `Объём: ${volumeText(all[0] / 1000)} ${volumeUnit}.`;
+      return;
+    }
+    volBox.classList.remove('hidden');
+    const shown = volumeOptions();
+    const chips = shown.map(v => h('button', {
+      class: 'chip' + (state.volumeL !== null && Math.abs(state.volumeL - v / 1000) < 1e-9 ? ' on' : ''),
+      onclick: () => { state.volumeL = v / 1000; drawVolume(); drawFields(); update(); },
+    }, `${volumeText(v / 1000)} ${volumeUnit}`));
+    if (all.length > shown.length) {
+      chips.push(h('button', {
+        class: 'chip inv-volume-more',
+        onclick: () => { state.volumesExpanded = true; drawVolume(); },
+      }, 'ещё'));
+    } else if (state.volumesExpanded && all.length > VOLUME_CHIPS_MAX) {
+      chips.push(h('button', {
+        class: 'chip inv-volume-more',
+        onclick: () => { state.volumesExpanded = false; drawVolume(); },
+      }, 'свернуть'));
+    }
+    volBox.replaceChildren(...chips);
+    const ownDefault = item.bottleL > 0 ? Number(item.bottleL)
+      : (item.volume > 0 ? Number(item.volume) / 1000 : 0);
+    volHint.textContent = ownDefault > 0
+      ? `В Описи: ${volumeText(ownDefault)} ${volumeUnit}. Если бутылка другая — выберите объём, итог пересчитается.`
+      : `Объёмы из «Тары»: ${all.map(v => volumeText(v / 1000)).join(', ')} ${volumeUnit}. Выберите объём.`;
   }
 
   // ---- «По весу»: поле веса. Без строки тары для объёма режим выключен.
@@ -3831,6 +3880,7 @@ function screenInvCount(item, prefill = null) {
       if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
     } else if (state.mode === 'ml') {
       if (modes.length > 1) kids.push(modeBox);
+      if (!isPiece && allVolumeMl.length === 0) kids.push(noVolumeHint);
       kids.push(openLabel, openInput);
     } else {
       // Объём в режиме веса тоже выбирается: у 0,5 / 0,7 / 1,0 своя тара.

@@ -548,6 +548,9 @@ test('F и C перепутаны (F < C): расчёт не применяет�
   assert.match(gin.densityWarn, /проверьте веса/);
   // Справочную на место мусора не подставляем: иначе ошибка останется незаметной.
   assert.notEqual(gin.density, 0.94);
+  // И пишем в «Лог», чтобы владелец видел причину, а не только пустое поле.
+  assert(state.log.some(line => String(line).includes('плотность вне разумных пределов')),
+    'в лог записано предупреждение о мусорных весах');
   const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1240 }));
   assert.equal(r.status, 'error');
   assert.match(r.error, /разумных пределов/);

@@ -3468,7 +3468,7 @@ function screenInvCount(item, prefill = null) {
   // Штуки и «объём не применяется» — без переключателя. Если объёмов нет
   // вообще — тоже: пишем «объём не задан» и не считаем по объёму/весу.
   const volumeAllowed = !isPiece && item.noVolume !== true && allVolumeMl.length > 0;
-  const weightAllowed = !isPiece && allVolumeMl.length > 0;
+  const weightAllowed = !isPiece && item.noVolume !== true && allVolumeMl.length > 0;
   const numOr0 = v => (Number(v) > 0 ? Number(v) : 0);
   /** «расчётная: 1058 − 402 на 700 мл», «ручная», «справочная». */
   function densitySourceText(v) {

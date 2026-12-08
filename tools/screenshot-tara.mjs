@@ -1,17 +1,21 @@
 // =====================================================================
-//  ЛИСТ «ТАРА»: СКРИНШОТЫ ЭКРАНА ПОДСЧЁТА
+//  ЛИСТ «ТАРА»: СКРИНШОТЫ РЕЖИМА «ПО ВЕСУ»
 //
-//  Показывает, что после заполнения листа «Тара» режим ввода по весу
-//  включается только у позиций, у которых есть вес пустой тары:
-//    1) «Виски Дюарс 15 лет Монарх» — вес 430 г из листа → чип «Весом» есть,
-//       ввод веса 1240 г даёт остаток (1240 − 430) / 0,945 ≈ 857 мл;
-//    2) «Ангостура» — веса в листе нет → чипа «Весом» нет, только «В мл».
+//  Проверяем не свой клиент, а клиент ветки dsh-threads/24-517236: лист
+//  «Тара» и режим «По весу» вводит именно она, в этой ветке её кода нет.
+//  Поэтому демо-сервер нужно поднять из рабочей копии #24:
 //
-//  Поднимает настоящий Chrome в headless, открывает демо-сервер
-//  (tools/demo-server.mjs) в окне 375×812. Боевую таблицу не трогает.
+//    cd "E:\ESSE BOT\.agents\worktrees\dsh-threads-24-517236"
+//    node tools/demo-server.mjs                    # уже слушает 127.0.0.1:8799
+//    node tools/screenshot-tara.mjs                # этот скрипт, из ветки 25
 //
-//  Запуск: node tools/screenshot-tara.mjs
-//  Требует уже запущенный demo-server на 127.0.0.1:8799.
+//  В демо-справочнике #24 уже есть нужные позиции:
+//    «Джин Монки 47» — вес тары 402 г, плотность 0,937 (ручная) → 1240 г даёт
+//      894 мл и строку «1 240 г − 402 г тары = 894 мл»;
+//    «Джин Бифитер» — веса тары нет → «По весу» для позиции выключен:
+//      поле неактивно и подсказка «Вес тары не задан — заполните лист «Тара»…».
+//
+//  Скриншоты кладутся в docs/tara/ этой ветки. боевую таблицу не трогает.
 // =====================================================================
 
 import fs from 'node:fs';
@@ -22,8 +26,8 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(ROOT, 'docs', 'tara');
-const DEMO = 'http://127.0.0.1:8799';
-const PORT = 9336;
+const DEMO = process.env.TARA_DEMO || 'http://127.0.0.1:8799';
+const PORT = Number(process.env.TARA_CDP_PORT || 9336);
 const CHROME = process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 const VIEW = { width: 375, height: 812 };
 
@@ -79,6 +83,14 @@ async function launchChrome() {
 
 async function main() {
   fs.mkdirSync(OUT, { recursive: true });
+  // Демо-сервер должен отдавать справочник с весами — иначе проверять нечего.
+  const probe = await fetch(DEMO + '/exec?action=config').then(r => r.json()).catch(e => {
+    throw new Error('демо-сервер не отвечает на ' + DEMO + ': ' + e.message);
+  });
+  const gin = (probe.inventory && probe.inventory.items || []).filter(i => /^Джин Монки 47$/.test(i.name));
+  assert(gin.length === 1 && gin[0].tare === 402,
+    'демо-сервер не из ветки #24: нет позиции «Джин Монки 47» с весом 402 г (config.inventory)');
+
   const { proc, profile, wsUrl } = await launchChrome();
   const ws = new WebSocket(wsUrl);
   await new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); });
@@ -106,16 +118,16 @@ async function main() {
     }
     throw new Error('Не дождались: ' + (label || expression));
   };
-  const clickText = async (text, tag = 'button') => {
+  const clickText = async (text, sel = 'button') => {
     const ok = await evaluate(`(() => {
-      const el = [...document.querySelectorAll(${JSON.stringify(tag)})]
+      const el = [...document.querySelectorAll(${JSON.stringify(sel)})]
         .find(b => (b.textContent || '').trim().replace(/\\s+/g, ' ').includes(${JSON.stringify(text)}));
       if (!el) return false;
       el.scrollIntoView({ block: 'center' });
       el.click();
       return true;
     })()`);
-    if (!ok) throw new Error('Не нашли кнопку «' + text + '»');
+    if (!ok) throw new Error('Не нашли «' + text + '» (' + sel + ')');
     await sleep(300);
   };
   const shot = async name => {
@@ -128,22 +140,21 @@ async function main() {
     await waitFor('document.readyState === "complete"', 20000, 'загрузка страницы');
     await sleep(500);
   };
-  const chips = () => evaluate(`(() => [...document.querySelectorAll('.chips .chip')].map(b => (b.textContent || '').trim()))()`);
-
+  const text = async sel => evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)}); return e ? (e.textContent || '').replace(/\\s+/g, ' ').trim() : null; })()`);
   const openItem = async (category, kind, name) => {
-    // Каждый раз идём с главной: так не зависим от глубины стека экранов.
     await goto(DEMO + '/');
     await waitFor('[...document.querySelectorAll(".tile")].some(b => b.textContent.includes("Инвентаризация"))', 20000, 'главная');
     await clickText('Инвентаризация');
-    await waitFor('[...document.querySelectorAll(".row")].some(b => b.textContent.includes("Алкоголь"))', 15000, 'категории');
+    await waitFor('[...document.querySelectorAll(".row")].some(b => b.textContent.includes(' + JSON.stringify(category) + '))', 15000, 'категории');
     await clickText(category, '.row');
-    await waitFor('document.querySelector(".search")', 10000, 'виды');
-    if (kind) { await clickText(kind, '.row'); await waitFor('[...document.querySelectorAll(".row")].length > 0', 10000, 'позиции'); }
+    await waitFor('document.querySelector(".search")', 10000, 'список');
+    if (kind) { await clickText(kind, '.row'); await waitFor('[...document.querySelectorAll(".row")].some(b => b.textContent.includes(' + JSON.stringify(name) + '))', 10000, 'позиции'); }
     await clickText(name, '.row');
-    await waitFor('document.querySelector("input.qty.big")', 10000, 'экран ввода');
+    await waitFor('document.querySelector(".inv-modes")', 10000, 'экран подсчёта');
   };
 
   try {
+    // ---------- вход ----------
     await goto(DEMO + '/');
     await waitFor('[...document.querySelectorAll("button.chip")].some(b => b.textContent.includes("Анна"))', 20000, 'вход');
     await clickText('Анна');
@@ -151,39 +162,35 @@ async function main() {
     await clickText('Войти');
     await waitFor('[...document.querySelectorAll(".tile")].some(b => b.textContent.includes("Инвентаризация"))', 20000, 'главная');
 
-    // ---------- позиция со весом тары: режим «Весом» есть ----------
-    await openItem('Алкоголь', 'Виски', 'Виски Дюарс 15 лет Монарх');
-    let c = await chips();
-    console.log('чипы у виски: ' + JSON.stringify(c));
-    assert(c.some(x => x.includes('Весом')), 'у виски нет чипа «Весом» — вес тары не применился');
-    await clickText('Весом', '.chip');
-    // Первое поле — «полных бутылок», второе — вес/остаток. Заполняем второе.
-    await evaluate(`(() => {
-      const inputs = [...document.querySelectorAll('input.qty.big')];
-      const inp = inputs[inputs.length - 1];
-      inp.value = '1240';
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
-    })()`);
+    // ---------- 1. вес тары есть: «По весу» работает ----------
+    await openItem('Алкоголь', 'Крепкий алкоголь', 'Джин Монки 47');
+    const modes = await evaluate(`(() => [...document.querySelectorAll('.inv-modes .chip')].map(b => (b.textContent || '').trim()))()`);
+    console.log('способы подсчёта: ' + JSON.stringify(modes));
+    assert(modes.includes('По весу'), 'в клиенте #24 нет способа «По весу»');
+    await clickText('По весу', '.inv-modes .chip');
+    const disabledOn = await evaluate(`(() => { const i = document.querySelector('input.inv-weight'); return i ? i.disabled : null; })()`);
+    console.log('поле веса у «Джин Монки 47» неактивно: ' + disabledOn);
+    assert(disabledOn === false, 'у позиции с весом тары поле веса должно быть активным');
+    await evaluate(`(() => { const inp = document.querySelector('input.inv-weight'); inp.value = '1240'; inp.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
     await sleep(400);
-    const total = await evaluate(`(() => (document.querySelector('.total') || {}).textContent || '')()`);
-    console.log('итог по весу 1240 г: ' + total);
-    assert(/85[0-9]/.test(total), 'итог по весу посчитан неверно: ' + total);
+    const total = await text('.total');
+    const info = await text('.inv-weight-info');
+    console.log('итог: ' + total + ' | ' + info);
+    assert(/894/.test(total || ''), 'ожидали «Итого: 894 мл», получили: ' + total);
+    assert(/402/.test(info || '') && /0,937/.test(info || ''), 'в строке расчёта нет веса тары и плотности: ' + info);
     await shot('02-app-weight-on.png');
 
-    // ---------- позиция без веса тары: режим «Весом» выключен ----------
-    await openItem('Алкоголь', 'Аперитивы и биттеры', 'Ангостура');
-    c = await chips();
-    console.log('чипы у Ангостуры: ' + JSON.stringify(c));
-    assert(!c.some(x => x.includes('Весом')), 'у Ангостуры есть чип «Весом», хотя веса тары нет');
+    // ---------- 2. веса тары нет: «По весу» выключен ----------
+    await openItem('Алкоголь', 'Крепкий алкоголь', 'Джин Бифитер');
+    await clickText('По весу', '.inv-modes .chip');
+    const disabledOff = await evaluate(`(() => { const i = document.querySelector('input.inv-weight'); return i ? i.disabled : null; })()`);
+    const hint = await text('.inv-weight-hint');
+    const weightClass = await evaluate(`(() => { const i = document.querySelector('input.inv-weight'); return i ? i.className : null; })()`);
+    console.log('поле веса у «Джин Бифитер» неактивно: ' + disabledOff + ' | класс: ' + weightClass);
+    console.log('подсказка: ' + hint);
+    assert(disabledOff === true, 'без веса тары поле веса должно быть неактивным');
+    assert(/Вес тары не задан/.test(hint || ''), 'нет подсказки про незаполненный лист «Тара»: ' + hint);
     await shot('03-app-weight-off.png');
-
-    // ---------- заготовка без объёма: тоже без «Весом» ----------
-    await openItem('Заготовки (ПФ)', null, 'Негрони ПФ');
-    c = await chips();
-    console.log('чипы у ПФ: ' + JSON.stringify(c));
-    assert(!c.some(x => x.includes('Весом')), 'у ПФ есть чип «Весом»');
-    await shot('04-app-weight-off-pf.png');
 
     console.log('\nГотово: ' + fs.readdirSync(OUT).filter(f => f.endsWith('.png')).join(', '));
   } finally {
@@ -193,4 +200,3 @@ async function main() {
 }
 
 main().catch(e => { console.error('ОШИБКА: ' + e.message); process.exit(1); });
-

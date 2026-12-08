@@ -354,23 +354,7 @@ function config() {
     ttk: [
       { name: 'Хуго', category: 'Игристое', glass: 'Винный', method: 'Билд', ingredients: ['Просекко 100', 'Бузина 20'], garnish: 'Мята', notes: '', photoId: '' },
     ],
-    // Инвентаризация: четыре позиции, чтобы было видно разницу «По весу»
-    // (в текущем клиенте — чип «Весом»). Веса — те, что реально стоят в листе
-    // «Тара» после заполнения из Описи: у виски 430 г, у вина 400 г справочно.
-    // Ангостура и ПФ веса не получили — для них режим по весу не включается.
-    inventory: {
-      active: 'Ноябрь', locations: ['Склад'], giftLocations: ['Кабинет'],
-      items: [
-        { category: 'Алкоголь', kind: 'Виски', name: 'Виски Дюарс 15 лет Монарх', unit: 'мл',
-          volume: 700, bottleL: 0.7, noVolume: false, tare: 430, density: 0.945, densitySource: 'справочная' },
-        { category: 'Вино', kind: 'Красное', name: 'Саперави кр.сух', unit: 'мл',
-          volume: 750, bottleL: 0.75, noVolume: false, tare: 400, density: 0.99, densitySource: 'справочная' },
-        { category: 'Алкоголь', kind: 'Аперитивы и биттеры', name: 'Ангостура', unit: 'мл',
-          volume: 200, bottleL: 0.2, noVolume: false, tare: 0, density: 0, densitySource: '' },
-        { category: 'Заготовки (ПФ)', kind: 'Батчи коктейлей', name: 'Негрони ПФ', unit: 'мл',
-          volume: 0, bottleL: 0, noVolume: false, tare: 0, density: 0, densitySource: '' },
-      ],
-    },
+    inventory: { active: 'Ноябрь', locations: ['Склад'], giftLocations: ['Кабинет'], items: [] },
     acts,
     shelfLife: [
       { name: 'Мята (листья)', short: '', hours: 24, note: '' },

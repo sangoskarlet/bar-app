@@ -328,14 +328,38 @@ function demoRefDensity(category, kind, name) {
   return 0;
 }
 
-/** Точный объём →通用-строка (volumeMl = 0) → null. Первая подходящая. */
+/** Допуск объёма, мл: 750 и 749,9 — один объём (как на бэкенде). */
+const DEMO_TARE_TOLERANCE_ML = 5;
+
+/** Объём тары → мл: 750, «750 мл», 0,75, «0,75 л», «0.75» — всё 750. */
+function demoVolumeMl(v) {
+  const numMl = n => (!isFinite(n) || !(n > 0) ? 0 : Math.round(n < 10 ? n * 1000 : n));
+  if (typeof v === 'number') return numMl(v);
+  const s = String(v === null || v === undefined ? '' : v).toLowerCase().trim();
+  if (!s) return 0;
+  const m = /(\d+(?:[.,]\d+)?)/.exec(s.replace(/\s+/g, ''));
+  if (!m) return 0;
+  const n = Number(m[1].replace(',', '.'));
+  if (!isFinite(n) || !(n > 0)) return 0;
+  const unit = s.replace(/[\d.,\s]/g, '');
+  const liters = /^(л|литр\w*|l|lt|liter\w*)$/.test(unit);
+  return Math.round(liters || n < 10 ? n * 1000 : n);
+}
+
+/** Точный объём (±5 мл) →通用-строка (volumeMl = 0) → null. Ближайшая. */
 function demoPickTare(variants, volumeMl) {
   const ml = Math.max(0, Math.round(Number(volumeMl) || 0));
   if (ml > 0) {
-    const exact = variants.find(v => v.volumeMl === ml && v.tare > 0);
-    if (exact) return exact;
+    let best = null, bestDiff = Infinity;
+    for (const v of variants) {
+      const vMl = demoVolumeMl(v.volumeMl);
+      if (!(vMl > 0) || !(Number(v.tare) > 0)) continue;
+      const diff = Math.abs(vMl - ml);
+      if (diff <= DEMO_TARE_TOLERANCE_ML && diff < bestDiff) { best = v; bestDiff = diff; }
+    }
+    if (best) return best;
   }
-  return variants.find(v => !(v.volumeMl > 0) && v.tare > 0) || null;
+  return variants.find(v => !(demoVolumeMl(v.volumeMl) > 0) && v.tare > 0) || null;
 }
 
 /**
@@ -360,12 +384,19 @@ function demoInventoryItems(base) {
       });
     }
     const variants = raw.map(v => {
-      const volumeMl = Math.max(0, Math.round(Number(v.volumeMl) || 0));
-      const tare = Number(v.tare) > 0 ? Number(v.tare) : 0;
-      const full = Number(v.fullG) > 0 ? Number(v.fullG) : 0;
+      const volumeMl = demoVolumeMl(v.volumeMl);
+      let tare = Number(v.tare) > 0 ? Number(v.tare) : 0;
+      let full = Number(v.fullG) > 0 ? Number(v.fullG) : 0;
       const manual = Number(v.densityManual) > 0 ? Number(v.densityManual) : 0;
+      // Владелец мог перепутать C и F: полная не может быть легче пустой.
+      const swapped = tare > 0 && full > 0 && tare > full;
+      if (swapped) { const t = tare; tare = full; full = t; }
       let density = 0, densitySource = '', densityFullG = 0, densityEmptyG = 0, densityVolumeMl = 0;
-      let densityWarn = '';
+      let densityWarn = swapped
+        ? 'вес пустой и вес полной тары перепутаны местами' +
+          (volumeMl > 0 ? ' для ' + (volumeMl / 1000).toString().replace('.', ',') + ' л' : '') +
+          ': считаю меньшее значение пустой тарой; поменяйте C и F'
+        : '';
       if (manual > 0) {
         density = manual;
         densitySource = 'ручная';
@@ -379,7 +410,8 @@ function demoInventoryItems(base) {
           densityEmptyG = tare;
           densityVolumeMl = volumeMl;
         } else {
-          densityWarn = 'плотность вне разумных пределов 0,70–1,60 г/мл — проверьте веса в листе «Тара»: ' +
+          densityWarn = (swapped ? densityWarn + ' ' : '') +
+            'плотность вне разумных пределов 0,70–1,60 г/мл — проверьте веса в листе «Тара»: ' +
             'не перепутаны ли объём, вес полной и вес пустой';
         }
       } else if (ref > 0) {
@@ -391,14 +423,19 @@ function demoInventoryItems(base) {
       };
     }).sort((a, b) => (a.volumeMl || 1e9) - (b.volumeMl || 1e9));
     // Объёмы для кнопок: из Описи + все конкретные объёмы строк «Тары».
-    // Ноль (通用-строка) в список не попадает.
+    // Ноль (通用-строка) в список не попадает; 750 и 749,9 — один объём.
     const vols = [];
-    if (it.bottleL > 0) vols.push(Math.round(Number(it.bottleL) * 1000));
-    if (it.unit !== 'г' && it.volume > 0) vols.push(Math.round(Number(it.volume)));
-    raw.forEach(v => { if (Number(v.volumeMl) > 0) vols.push(Math.round(Number(v.volumeMl))); });
-    const tareVolumes = Array.from(new Set(vols.filter(v => v > 0))).sort((a, b) => b - a);
-    let defaultMl = it.bottleL > 0 ? Math.round(it.bottleL * 1000) : 0;
-    if (tareVolumes.length && (!(defaultMl > 0) || tareVolumes.indexOf(defaultMl) === -1)) {
+    const addVol = ml => {
+      if (!(ml > 0) || vols.some(x => Math.abs(x - ml) <= DEMO_TARE_TOLERANCE_ML)) return;
+      vols.push(ml);
+    };
+    if (it.bottleL > 0) addVol(demoVolumeMl(it.bottleL));
+    if (it.unit !== 'г' && it.volume > 0) addVol(demoVolumeMl(it.volume));
+    raw.forEach(v => addVol(demoVolumeMl(v.volumeMl)));
+    const tareVolumes = vols.sort((a, b) => b - a);
+    let defaultMl = it.bottleL > 0 ? demoVolumeMl(it.bottleL) : 0;
+    if (tareVolumes.length &&
+        (!(defaultMl > 0) || !tareVolumes.some(v => Math.abs(v - defaultMl) <= DEMO_TARE_TOLERANCE_ML))) {
       defaultMl = tareVolumes[0];
     }
     const sel = demoPickTare(variants, defaultMl);
@@ -438,6 +475,22 @@ function demoInventory() {
         { volumeMl: 1000, tare: 520, fullG: 1470 }, // 0,95
         { volumeMl: 750, tare: 430, fullG: 1135 },  // 0,94
       ] },
+    // Живой кейс владельца: в строке 0,75 л перепутаны C и F (1170 и 489).
+    // Тара должна взяться 489, плотность (1170 − 489) / 750 = 0,908.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джим Бим Перепутано', unit: 'мл', volume: 1000, bottleL: 1, noVolume: false,
+      tareVariants: [
+        { volumeMl: 1000, tare: 520, fullG: 1470 },
+        { volumeMl: '0,75 л', tare: 1170, fullG: 489 },
+      ] },
+    // Форматы объёма: «0,75 л», «750 мл», 749,9 — один объём 750.
+    // Конкретная строка 750 +通用-строка 400: для 1 л сработает通用.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Виски Форматы', unit: 'мл', volume: 0, bottleL: 1, noVolume: false,
+      tareVariants: [
+        { volumeMl: '0,75 л', tare: 430, fullG: 1135 },
+        { volumeMl: '750 мл', tare: 430, fullG: 1135 },
+        { volumeMl: 749.9, tare: 430, fullG: 1135 },
+        { volumeMl: 0, tare: 400, densityManual: 0.94 },
+      ] },
     // Объёмов нет ни в Описи, ни в «Таре» — переключателя быть не должно.
     { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Виски Без Объёма', unit: 'мл', volume: 0, bottleL: 0, noVolume: false },
     // Пять объёмов: показываем 4 + «ещё», полный список по «ещё».
@@ -453,6 +506,10 @@ function demoInventory() {
     // Есть только 0,5 л: для 0,7 л веса нет — режим веса выключен с подсказкой.
     { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Виски Только 0,5', unit: 'мл', volume: 500, bottleL: 0.7, noVolume: false,
       tareVariants: [{ volumeMl: 500, tare: 380, fullG: 850 }] },
+    // В «Таре» только 1 л,通用 нет; в Описи 0,75 — на 0,75 вес выключен,
+    // чужую тару 1 л не подставляем.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Виски Только 1л', unit: 'мл', volume: 750, bottleL: 0.75, noVolume: false,
+      tareVariants: [{ volumeMl: 1000, tare: 520, fullG: 1470 }] },
     // Веса тары нет — «По весу» для позиции выключен.
     { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Бифитер', unit: 'мл', volume: 700, tare: 0, bottleL: 0.7, noVolume: false },
     // Ручная плотность 1,9 — вне обычного диапазона 0,8–1,4: предупреждение.

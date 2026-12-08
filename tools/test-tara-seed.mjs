@@ -5,7 +5,7 @@
 //    * по строке на каждую позицию Описи, порядок как в Описи;
 //    * заполнены только «позиция» и «активен»;
 //    * объём, вес пустой тары и плотность — пустые (их не выдумываем);
-//    * шапка ровно из пяти колонок схемы #24, без «источника»;
+//    * шапка A–F: пять старых колонок и «вес_полной_г» в конце, без «источника»;
 //    * пустой справочник не падает.
 //
 //  Запуск: node tools/test-tara-seed.mjs
@@ -24,9 +24,10 @@ function test(name, fn) {
 
 const item = (name, category = 'Алкоголь') => ({ name, category, kind: 'Виски', unit: 'мл', volume: 700 });
 
-test('шапка — ровно пять колонок схемы #24, без «источника»', () => {
-  assert.deepEqual(TARE_HEADERS, ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен']);
-  assert.equal(TARE_HEADERS.length, 5);
+test('шапка A–F: «вес_полной_г» в конце, без «источника»', () => {
+  assert.deepEqual(TARE_HEADERS, ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен', 'вес_полной_г']);
+  assert.equal(TARE_HEADERS.length, 6);
+  assert.equal(TARE_HEADERS[5], 'вес_полной_г');
   assert.equal(TARE_HEADERS.includes('источник'), false);
 });
 
@@ -39,17 +40,18 @@ test('по строке на каждую позицию, порядок как 
 
 test('заполнены только позиция и «активен», остальное пусто', () => {
   const values = tareSheetValues(buildTareRows({ inventory: { items: [item('Виски Дюарс')] } }));
-  assert.deepEqual(values, [['Виски Дюарс', '', '', '', 'да']]);
+  assert.deepEqual(values, [['Виски Дюарс', '', '', '', 'да', '']]);
   assert.equal(TARE_ACTIVE, 'да');
 });
 
-test('объём и вес НЕ подставляются, даже если они есть в Описи', () => {
+test('объём, веса и плотность НЕ подставляются, даже если они есть в Описи', () => {
   // В Описи у виски объём 700 мл и мог бы быть вес тары — в «Тару» это не идёт.
   const cfg = { inventory: { items: [{ name: 'Виски Дюарс', category: 'Алкоголь', kind: 'Виски', unit: 'мл', volume: 700, tare: 430, density: 0.945 }] } };
   const [row] = tareSheetValues(buildTareRows(cfg));
   assert.equal(row[1], '');
   assert.equal(row[2], '');
   assert.equal(row[3], '');
+  assert.equal(row[5], '', 'вес полной тоже не выдумываем');
 });
 
 test('названия с кавычками, запятыми и «ё» не меняются', () => {
@@ -76,7 +78,7 @@ test('позиции без названия отсекаются (их не б�
   const rows = buildTareRows({
     inventory: { items: [{ name: '', category: 'Прочее' }, { name: 'Мята', category: 'Продукты' }] },
   });
-  assert.deepEqual(tareSheetValues(rows), [['Мята', '', '', '', 'да']]);
+  assert.deepEqual(tareSheetValues(rows), [['Мята', '', '', '', 'да', '']]);
 });
 
 const failed = results.filter(r => r[0] === 'FAIL');

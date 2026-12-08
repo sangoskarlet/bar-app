@@ -3407,10 +3407,25 @@ function screenInvCount(item, prefill = null) {
   const tareEmpty = Number(item.tare) > 0 ? Number(item.tare) : 0;
   const density = Number(item.density) > 0 ? Number(item.density) : 0;
   const densitySource = item.densitySource || '';
+  // Числа, из которых сервер получил расчётную плотность. Клиент их не
+  // пересчитывает — только показывает, чтобы было видно, откуда 0,937.
+  const densityFullG = Number(item.densityFullG) > 0 ? Number(item.densityFullG) : 0;
+  const densityEmptyG = Number(item.densityEmptyG) > 0 ? Number(item.densityEmptyG) : 0;
+  const densityVolumeMl = Number(item.densityVolumeMl) > 0 ? Number(item.densityVolumeMl) : 0;
+  const densityWarnText = item.densityWarn || '';
   const tareReady = !isPiece && tareEmpty > 0;   // заполнен «вес_пустой_г»
-  const densityReady = tareReady && density > 0; // есть ручная или справочная ρ
+  const densityReady = tareReady && density > 0; // есть ручная, расчётная или справочная ρ
   const canWeighOpen = tareReady && (item.unit === 'г' || density > 0);
   const densityWarn = densityReady && (density < 0.8 || density > 1.4);
+  /** «расчётная: 1058 − 402 на 700 мл», «ручная», «справочная». */
+  function densitySourceText() {
+    if (densitySource === 'расчётная' && densityFullG > 0 && densityVolumeMl > 0) {
+      const empty = densityEmptyG > 0 ? densityEmptyG : tareEmpty;
+      const show = v => String(Math.round(Number(v) * 10) / 10).replace('.', ',');
+      return `расчётная: ${show(densityFullG)} − ${show(empty)} на ${show(densityVolumeMl)} мл`;
+    }
+    return densitySource || 'справочная';
+  }
   const modes = [];
   if (!isPiece) {
     if (volumeAllowed) modes.push('bottle');
@@ -3553,12 +3568,14 @@ function screenInvCount(item, prefill = null) {
   const weightHint = h('p', { class: 'hint left inv-weight-hint' },
     'Вес тары не задан — заполните лист «Тара»: позиция и вес_пустой_г. Без этого режим веса для позиции не работает.');
   const densityHint = h('p', { class: 'hint left inv-weight-hint' },
-    'Плотность не задана — впишите «плотность_вручную» в лист «Тара» (или проверьте категорию позиции).');
+    densityWarnText ||
+    'Плотность не задана — впишите «плотность_вручную» или заполните объём, вес полной и вес пустой в лист «Тара».');
   function drawWeightInfo() {
     if (state.mode !== 'weight') return;
     if (!densityReady) { weightInfo.textContent = ''; weightInfo.className = 'muted inv-weight-info'; return; }
     const c = weightCalc();
-    const parts = [`Тара ${fmtNum(tareEmpty)} г · плотность ${densityText(density)} (${densitySource || 'справочная'})`];
+    // Ровно та прозрачность, которой не хватало: видно, откуда плотность.
+    const parts = [`Тара ${fmtNum(tareEmpty)} г · плотность ${densityText(density)} (${densitySourceText()})`];
     if (c.error) parts.push(c.error);
     if (densityWarn) parts.push(`плотность ${densityText(density)} вне обычного диапазона 0,8–1,4 — проверьте лист «Тара»`);
     weightInfo.textContent = parts.join(' · ');
@@ -3615,7 +3632,10 @@ function screenInvCount(item, prefill = null) {
 
     if (state.mode === 'weight') {
       if (!tareReady) return toast('Вес тары не задан — заполните лист «Тара» (позиция и вес_пустой_г)', 'bad');
-      if (!densityReady) return toast('Плотность не задана — впишите «плотность_вручную» в лист «Тара»', 'bad');
+      if (!densityReady) {
+        return toast(densityWarnText ||
+          'Плотность не задана — впишите «плотность_вручную» или заполните объём, вес полной и вес пустой в лист «Тара»', 'bad');
+      }
       const c = weightCalc();
       if (!c.has) return toast('Введите вес бутылки, г', 'bad');
       if (c.error) return toast(c.error, 'bad');

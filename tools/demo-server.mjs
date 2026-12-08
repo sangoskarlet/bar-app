@@ -330,17 +330,42 @@ function demoRefDensity(category, kind, name) {
 
 /**
  * Досчитывает плотность и источник так же, как сервер в inventoryItems_:
- * из «Тары» приходит только вес пустой бутылки и (необязательно) ручная
- * плотность; иначе — справочная по категории.
+ * ручная (D) → расчётная по двум весам (B, C, F) → справочная по категории.
+ * Расчётную проверяем диапазоном 0,70–1,60: вне его — «нет данных» и
+ * предупреждение, а не тихая подстановка справочной.
  */
 function demoInventoryItems(base) {
   return base.map(it => {
     const tare = it.tare > 0 ? it.tare : 0;
     const ref = demoRefDensity(it.category, it.kind, it.name);
     const manual = it.densityManual > 0 ? it.densityManual : 0;
-    const density = manual > 0 ? manual : ref;
-    const densitySource = manual > 0 ? 'ручная' : ref > 0 ? 'справочная' : '';
-    return Object.assign({}, it, { tare, density, densitySource });
+    const full = it.fullG > 0 ? it.fullG : 0;
+    const volume = it.volume > 0 ? it.volume : 0;
+    let density = 0, densitySource = '', densityFullG = 0, densityEmptyG = 0, densityVolumeMl = 0;
+    let densityWarn = '';
+    if (manual > 0) {
+      density = manual;
+      densitySource = 'ручная';
+    } else if (tare > 0 && full > 0 && volume > 0) {
+      // Объём в мл: (F − C) / B — сразу г/мл, не г/л.
+      const d = (full - tare) / volume;
+      if (d >= 0.70 && d <= 1.60) {
+        density = Math.round(d * 1000) / 1000;
+        densitySource = 'расчётная';
+        densityFullG = full;
+        densityEmptyG = tare;
+        densityVolumeMl = volume;
+      } else {
+        densityWarn = 'плотность вне разумных пределов 0,70–1,60 г/мл — проверьте веса в листе «Тара»: ' +
+          'не перепутаны ли объём, вес полной и вес пустой';
+      }
+    } else if (ref > 0) {
+      density = ref;
+      densitySource = 'справочная';
+    }
+    return Object.assign({}, it, {
+      tare, density, densitySource, densityFullG, densityEmptyG, densityVolumeMl, densityWarn,
+    });
   });
 }
 
@@ -351,6 +376,10 @@ function demoInventory() {
     { category: 'Алкоголь', kind: 'Вино', name: 'Просекко Брют', unit: 'мл', volume: 750, tare: 0, bottleL: 0.75, noVolume: false },
     // Ручная плотность 0,937 из «Тары»: 1240 г − 402 г → 894 мл.
     { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Монки 47', unit: 'мл', volume: 700, tare: 402, densityManual: 0.937, bottleL: 0.7, noVolume: false },
+    // Расчётная плотность по двум весам: (1058 − 402) / 700 = 0,937 г/мл.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Бурбон Расчётный', unit: 'мл', volume: 700, tare: 402, fullG: 1058, bottleL: 0.7, noVolume: false },
+    // Перепутаны колонки: (2800 − 402) / 700 = 3,426 — вне 0,70–1,60 → предупреждение.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Бурбон Перепутано', unit: 'мл', volume: 700, tare: 402, fullG: 2800, bottleL: 0.7, noVolume: false },
     // Веса тары нет — «По весу» для позиции выключен.
     { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Бифитер', unit: 'мл', volume: 700, tare: 0, bottleL: 0.7, noVolume: false },
     // Ручная плотность 1,9 — вне обычного диапазона 0,8–1,4: предупреждение.

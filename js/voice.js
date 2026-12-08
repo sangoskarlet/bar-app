@@ -240,7 +240,7 @@ export function parseInventoryPhrase(text, { items = [], item = null } = {}) {
   const target = item;
   tokens.forEach((t, i) => {
     if (t.num === undefined || used.has(i)) return;
-    const byBottle = target ? (target.unit !== 'шт' && target.volume > 0) : true;
+    const byBottle = target ? (target.unit !== 'шт' && (target.bottleL > 0 || target.volume > 0)) : true;
     if (target && target.unit === 'шт') { if (res.full === null) res.full = t.num; return; }
     if (!byBottle) { if (res.open === null) res.open = t.num; return; }
     if (Number.isInteger(t.num) && t.num <= 30 && res.full === null) res.full = t.num;

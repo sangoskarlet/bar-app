@@ -1,0 +1,607 @@
+// =====================================================================
+//  ЛОКАЛЬНЫЕ ТЕСТЫ БЭКЕНДА: ОБЪЁМ ЗАКРЫТОЙ БУТЫЛКИ
+//
+//  Проверяют серверную часть без сети и без Google (таблица-заглушка):
+//    * «Опись»!K «Объём бутылки, л» читается, а если пуст — берётся старый
+//      «Объём тары» (E, мл): 700 → 0,7; 750 → 0,75; 1000 → 1;
+//    * «Опись»!L «Объём не применяется» — галочка, разливное и порционное;
+//    * объём, выбранный на телефоне (volumeL), участвует в «Итого»:
+//      2 × 0,5 л + 150 мл = 1150 мл;
+//    * выбранный объём пишется в «Подсчёт»!Q, прежние столбцы не двигаются
+//      (ID остаётся в P — по нему работает идемпотентность);
+//    * без объёма в Описи и без выбора — прежняя ошибка, а не выдуманный ноль;
+//    * «Нет в описи» и штуки объём игнорируют, как раньше;
+//    * setupInventoryVolume() пишет шапки K/L/Q, заполняет K из E,
+//      не затирает уже заполненное и безопасен при повторном запуске.
+//
+//  Запуск: node tools/test-inventory-volume.mjs
+// =====================================================================
+
+import fs from 'node:fs';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+
+const CODE = fs.readFileSync(new URL('../apps-script/Код.gs', import.meta.url), 'utf8');
+
+// ---------- таблица-заглушка (как в test-stop-list.mjs) ----------
+class FakeRange {
+  constructor(sheet, row, col, numRows = 1, numCols = 1) {
+    this.sheet = sheet; this.row = row; this.col = col;
+    this.numRows = numRows; this.numCols = numCols;
+  }
+  getValues() {
+    const out = [];
+    for (let r = 0; r < this.numRows; r++) {
+      const line = [];
+      for (let c = 0; c < this.numCols; c++) line.push(this.sheet.get(this.row + r, this.col + c));
+      out.push(line);
+    }
+    return out;
+  }
+  getValue() { return this.sheet.get(this.row, this.col); }
+  setValue(v) { this.sheet.set(this.row, this.col, v); return this; }
+  setValues(values) {
+    values.forEach((line, r) => line.forEach((v, c) => this.sheet.set(this.row + r, this.col + c, v)));
+    return this;
+  }
+  setFontWeight() { return this; }
+  setNumberFormat() { return this; }
+  setDataValidation() { return this; }
+  createTextFinder(text) {
+    const sheet = this.sheet, row = this.row, col = this.col, rows = this.numRows;
+    return {
+      matchEntireCell() { return this; },
+      findNext() {
+        for (let i = 0; i < rows; i++) {
+          if (String(sheet.get(row + i, col)) === String(text)) return {};
+        }
+        return null;
+      },
+    };
+  }
+}
+
+class FakeSheet {
+  constructor(name, headers = [], rows = []) {
+    this.name = name;
+    this.cells = headers.length ? [headers.slice()] : [];
+    rows.forEach(r => this.cells.push(r.slice()));
+  }
+  getName() { return this.name; }
+  getLastRow() {
+    let last = 0;
+    this.cells.forEach((r, i) => {
+      if (r.some(v => v !== '' && v !== null && v !== undefined)) last = i + 1;
+    });
+    return last;
+  }
+  getLastColumn() {
+    let last = 0;
+    this.cells.forEach(r => r.forEach((v, i) => {
+      if (v !== '' && v !== null && v !== undefined) last = Math.max(last, i + 1);
+    }));
+    return last;
+  }
+  getMaxRows() { return Math.max(this.cells.length, 1000); }
+  getRange(row, col, numRows = 1, numCols = 1) { return new FakeRange(this, row, col, numRows, numCols); }
+  insertRowsAfter() {}
+  setFrozenRows() {}
+  setColumnWidth() {}
+  get(row, col) {
+    const r = this.cells[row - 1];
+    return r && r[col - 1] !== undefined ? r[col - 1] : '';
+  }
+  set(row, col, v) {
+    while (this.cells.length < row) this.cells.push([]);
+    const r = this.cells[row - 1];
+    while (r.length < col) r.push('');
+    // Таблицы показывают «'текст» без апострофа: он только формат ячейки.
+    r[col - 1] = typeof v === 'string' && v.startsWith("'") ? v.slice(1) : v;
+  }
+}
+
+class FakeSpreadsheet {
+  constructor(sheets = []) {
+    this.sheets = new Map();
+    sheets.forEach(([name, headers, rows]) => this.sheets.set(name, new FakeSheet(name, headers, rows)));
+  }
+  getSheetByName(name) { return this.sheets.get(name) || null; }
+  deleteSheet(sh) {
+    for (const [k, v] of this.sheets) if (v === sh) this.sheets.delete(k);
+  }
+  insertSheet(name) {
+    if (this.sheets.has(name)) throw new Error('лист уже есть: ' + name);
+    const sh = new FakeSheet(name);
+    this.sheets.set(name, sh);
+    return sh;
+  }
+}
+
+const state = { ss: null, log: [] };
+
+const sandbox = {
+  console,
+  Logger: { log: m => state.log.push(String(m)) },
+  PropertiesService: { getScriptProperties: () => ({ getProperty: () => null, setProperty: () => {} }) },
+  Utilities: { formatDate: () => '2026-12-08' },
+  UrlFetchApp: { fetch: () => { throw new Error('сеть в этом тесте не нужна'); } },
+  DriveApp: {},
+  SpreadsheetApp: {
+    openById: () => state.ss,
+    flush: () => {},
+    newDataValidation: () => {
+      const obj = {
+        requireCheckbox() { return obj; },
+        setAllowInvalid() { return obj; },
+        build() { return {}; },
+      };
+      return obj;
+    },
+  },
+  ScriptApp: { getProjectTriggers: () => [], deleteTrigger: () => {} },
+  ContentService: { createTextOutput: s => ({ setMimeType: () => s }) },
+  LockService: { getScriptLock: () => ({ tryLock: () => true, releaseLock: () => {} }) },
+  CacheService: { getScriptCache: () => ({ get: () => null, put: () => {}, remove: () => {} }) },
+};
+vm.createContext(sandbox);
+vm.runInContext(CODE, sandbox, { filename: 'Код.gs' });
+sandbox.log_ = (event, details) => state.log.push(event + ': ' + details);
+
+const INV_HEADERS = ['Категория', 'Вид', 'Позиция', 'Ед. учёта', 'Объём тары', 'Вес пустой тары, г', 'Плотность', 'Показывать'];
+const COUNT_HEADERS = ['Дата', 'Инвентаризация', 'Сотрудник', 'Место', 'Категория', 'Вид', 'Позиция', 'Полных',
+  'Открытая, мл', 'Открытая, вес г', 'Итого', 'Ед.', 'Актуально', 'Комментарий', 'Получено', 'ID записи'];
+
+const TARE_HEADERS = ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен'];
+const TARE_OLD_HEADERS = ['позиция', 'объём_мл', 'вес_полной_г', 'вес_пустой_г',
+  'плотность_расчётная', 'плотность_вручную', 'активен', 'ID записи'];
+
+const INV_ROWS = [
+  //            категория, вид, название, ед., E(мл), тара, плотн., показ, код, ед.сист, K, L
+  ['Алкоголь', 'Вино', 'Вино Розовое', 'мл', 750, 0, 0, true, '', '', 0.5, false],
+  ['Алкоголь', 'Крепкий', 'Джин Монки 47', 'мл', 700, 0, 0, true, '', '', '', false],
+  ['Алкоголь', 'Крепкий', 'Виски 0,75', 'мл', 750, 0, 0, true, '', '', '', false],
+  ['Алкоголь', 'Крепкий', 'Литровка', 'мл', 1000, 0, 0, true, '', '', '', false],
+  ['Алкоголь', 'Крепкий', 'Текстовая запись', 'мл', 700, 0, 0, true, '', '', '0,7', false],
+  ['Безалкогольное', 'Соки', 'Тоник для коктелей', 'мл', 0, 0, 0, true, '', '', '', false],
+  ['Пиво', 'Разливное', 'Шпатен', 'мл', 0, 0, 0, true, '', '', '', true],
+  ['Продукты', 'Фрукты', 'Лайм', 'г', 0, 0, 0, true, '', '', '', false],
+  ['Продукты', 'Заморозка', 'Лёд', 'шт', 0, 0, 0, true, '', '', '', false],
+];
+
+function makeSs({ invRows = INV_ROWS, countRows = [], tareRows = [] } = {}) {
+  return new FakeSpreadsheet([
+    ['Сотрудники', ['Имя', 'PIN', 'Роль', 'Активен'], [['Анна', '1234', 'бармен', true]]],
+    ['Справочник', ['Позиция', 'Ед.', 'Категория', 'Показывать'], [['Мята', 'г', 'Зелень', true]]],
+    ['Списки', ['Причины списания', 'Зоны уборки', 'Активная инвентаризация', 'Места инвентаризации',
+      'Места Gift-shop', 'Оформление приложения'], [['Бой', 'Бар', 'Октябрь', 'Склад', 'Кабинет', 'обычное']]],
+    ['Лог', ['Время', 'Событие', 'Детали'], []],
+    ['Опись', INV_HEADERS, invRows],
+    ['Подсчёт', COUNT_HEADERS, countRows],
+    ['Тара', TARE_HEADERS, tareRows],
+  ]);
+}
+
+const results = [];
+function test(name, fn) {
+  try { fn(); results.push(['ok', name]); }
+  catch (e) { results.push(['fail', name, e]); }
+}
+
+const itemsOf = () => sandbox.inventoryItems_(state.ss);
+const byName = name => itemsOf().find(it => it.name === name);
+const countRows = () => state.ss.getSheetByName('Подсчёт').cells.slice(1);
+const lastCount = () => countRows()[countRows().length - 1];
+
+// =====================================================================
+//  1. Опись: чтение объёма
+// =====================================================================
+test('K «Объём бутылки, л» важнее старого E', () => {
+  state.ss = makeSs();
+  const it = byName('Вино Розовое');
+  assert.equal(it.bottleL, 0.5);
+  assert.equal(it.volume, 750, 'старый объём тары остаётся как был');
+  assert.equal(it.noVolume, false);
+});
+
+test('K пуст — объём из старого E: 700 → 0,7, 750 → 0,75, 1000 → 1', () => {
+  state.ss = makeSs();
+  assert.equal(byName('Джин Монки 47').bottleL, 0.7);
+  assert.equal(byName('Виски 0,75').bottleL, 0.75);
+  assert.equal(byName('Литровка').bottleL, 1);
+});
+
+test('«0,7» текстом в K читается как число', () => {
+  state.ss = makeSs();
+  assert.equal(byName('Текстовая запись').bottleL, 0.7);
+});
+
+test('нет объёма ни в K, ни в E — bottleL = 0 (позиция без объёма)', () => {
+  state.ss = makeSs();
+  assert.equal(byName('Тоник для коктелей').bottleL, 0);
+  assert.equal(byName('Лайм').bottleL, 0);
+  assert.equal(byName('Лёд').bottleL, 0);
+});
+
+test('галочка «Объём не применяется» (L) читается', () => {
+  state.ss = makeSs();
+  assert.equal(byName('Шпатен').noVolume, true);
+  assert.equal(byName('Джин Монки 47').noVolume, false);
+});
+
+test('позиция, скрытая «Показывать», в опись не попадает', () => {
+  state.ss = makeSs({
+    invRows: [['Алкоголь', 'Вино', 'Скрытая', 'мл', 700, 0, 0, false, '', '', '', false]],
+  });
+  assert.equal(itemsOf().length, 0);
+});
+
+// =====================================================================
+//  2. Подсчёт: объём участвует в «Итого» и пишется в Q
+// =====================================================================
+function save(rec) {
+  const sheet = state.ss.getSheetByName('Подсчёт');
+  return sandbox.saveInventory_(state.ss, sheet, { name: 'Анна' }, rec,
+    'id-' + Math.random().toString(36).slice(2), new Date('2026-12-08T10:00:00Z'), false, '');
+}
+
+const baseRec = extra => Object.assign({
+  session: 'Октябрь', location: 'Склад', category: 'Алкоголь', item: 'Джин Монки 47',
+  full: 2, openMl: 150, weight: null, volumeL: null,
+}, extra);
+
+test('выбранный объём 0,5 л: 2 × 300 мл + 150 = 1150 мл, в Q — 0,5', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ volumeL: 0.5 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 1150);
+  assert.equal(lastCount()[16], 0.5, 'Q «Объём бутылки, л»');
+  assert.equal(lastCount()[10], 1150, 'K «Итого»');
+});
+
+test('объём 1 л: 2 × 1000 + 150 = 2150 мл', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ item: 'Литровка', volumeL: 1 }));
+  assert.equal(r.total, 2150);
+  assert.equal(lastCount()[16], 1);
+});
+
+test('без выбора — объём из Описи (0,7): 2 × 700 + 150 = 1550, Q = 0,7', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({}));
+  assert.equal(r.total, 1550);
+  assert.equal(lastCount()[16], 0.7);
+});
+
+test('объём 0,75 (не из набора) тоже считается: 2 × 750 = 1500', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ item: 'Виски 0,75', openMl: null, volumeL: 0.75 }));
+  assert.equal(r.total, 1500);
+  assert.equal(lastCount()[16], 0.75);
+});
+
+test('старые столбцы на месте: ID в P (16), «Итого» в K (11)', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ volumeL: 0.5 }));
+  const row = lastCount();
+  assert.equal(row.length >= 17, true);
+  assert.equal(row[10], r.total, 'K «Итого»');
+  assert.equal(row[11], 'мл', 'L «Ед.»');
+  assert.equal(row[12], true, 'M «Актуально»');
+  assert.equal(row[15].startsWith('id-'), true, 'P «ID записи»');
+});
+
+test('позиция без объёма и без выбора — прежняя ошибка, ноль не выдумываем', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ item: 'Тоник для коктелей', category: 'Безалкогольное', full: 1, volumeL: null }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /объёма бутылки/);
+  assert.equal(countRows().length, 0, 'строка не записана');
+});
+
+test('позиция без объёма + выбранный 1 л = 1000 + 300 = 1300', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ item: 'Тоник для коктелей', category: 'Безалкогольное', full: 1, openMl: 300, volumeL: 1 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 1300);
+  assert.equal(lastCount()[16], 1);
+});
+
+test('«Объём не применяется»: полных 2 по 0,5 — сервер всё равно считает по выбору', () => {
+  // Приложение для такой позиции объём не предлагает; если запись пришла
+  // со старого телефона — берём объём из неё, а не выдумываем.
+  state.ss = makeSs();
+  const r = save(baseRec({ item: 'Шпатен', category: 'Пиво', full: 2, openMl: 100, volumeL: 0.5 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 1100);
+});
+
+test('штуки: объём игнорируется, итог = количеству, Q пустая', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ item: 'Лёд', category: 'Продукты', full: 7, openMl: null, volumeL: 1 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 7);
+  assert.equal(lastCount()[16], '');
+});
+
+test('«Нет в описи»: объём не пишется, прежний расчёт', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ category: 'Нет в описи', item: 'Новый джин', unit: 'мл', full: 0, openMl: 400, volumeL: 1 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 400);
+  assert.equal(lastCount()[16], '');
+});
+
+test('мусор в объёме — ошибка, строка не пишется', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({ volumeL: 25 }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /объём/);
+  assert.equal(countRows().length, 0);
+});
+
+test('объём 0 и пусто — «не выбран», считаем по Описи', () => {
+  state.ss = makeSs();
+  const a = save(baseRec({ volumeL: 0 }));
+  assert.equal(a.status, 'saved');
+  assert.equal(a.total, 1550);
+  const b = save(baseRec({ volumeL: '' }));
+  assert.equal(b.status, 'saved');
+  assert.equal(b.total, 1550);
+});
+
+test('пересчёт той же позиции гасит прошлую строку (Актуально = FALSE)', () => {
+  state.ss = makeSs();
+  save(baseRec({ volumeL: 0.5 }));
+  save(baseRec({ volumeL: 1 }));
+  const rows = countRows();
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0][12], false, 'первая строка больше не актуальна');
+  assert.equal(rows[1][12], true);
+  assert.equal(rows[1][16], 1);
+});
+
+test('ввод по весу: (вес − вес пустой) / плотность из «Тары»', () => {
+  state.ss = makeSs({
+    invRows: [['Алкоголь', 'Крепкий', 'Весовая', 'мл', 700, 0, 0, true, '', '', '', false]],
+    tareRows: [['Весовая', 700, 400, 0.95, true]],
+  });
+  const r = save(baseRec({ item: 'Весовая', weight: 1100, openMl: null, volumeL: 0.7 }));
+  // open = (1100 − 400) / 0,95 = 736,8; итог = 2 × 700 + 736,8 = 2136,8 → по весу до целых 2137
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 2137);
+});
+
+// =====================================================================
+//  3. Тара и ввод по весу: вес пустой, плотность, ошибки
+// =====================================================================
+const TARE_GIN = ['Джин Монки 47', 700, 402, 0.937, true];
+
+test('вес пустой 402 г и ручная ρ 0,937: 1240 г → 894 мл; R–U заполнены', () => {
+  state.ss = makeSs({ tareRows: [TARE_GIN] });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.tare, 402, 'вес пустой тары');
+  assert.equal(gin.density, 0.937);
+  assert.equal(gin.densitySource, 'ручная');
+  const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1240, volumeL: null }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 894, '1240 г → 894 мл');
+  const row = lastCount();
+  assert.equal(row[9], 1240, 'J «вес»');
+  assert.equal(row[17], 0.937, 'R «плотность»');
+  assert.equal(row[18], 'ручная', 'S «источник плотности»');
+  assert.equal(row[19], 402, 'T «вес тары»');
+  assert.equal(row[20], 894, 'U «объём по весу, мл»');
+});
+
+test('несколько активных строк: вес и плотность усредняются; «нет» — не участвует', () => {
+  state.ss = makeSs({
+    tareRows: [
+      ['Джин Монки 47', 700, 402, 0.94, true],
+      ['Джин Монки 47', 700, 404, 0.95, true],
+      ['Джин Монки 47', 700, 300, 2.0, 'нет'],
+    ],
+  });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.tare, 403, 'средний вес пустой');
+  assert.equal(gin.density, 0.945, 'средняя ручная плотность');
+  assert.equal(gin.densitySource, 'ручная');
+});
+
+test('без ручной плотности — справочная по категории', () => {
+  state.ss = makeSs({
+    tareRows: [['Джин Монки 47', 700, 402, '', true]],
+    invRows: [
+      ['Алкоголь', 'Водка и настойки', 'Водка Тест', 'мл', 700, 0, 0, true, '', '', '', false],
+      ['Алкоголь', 'Виски', 'Виски Тест', 'мл', 700, 0, 0, true, '', '', '', false],
+      ['Вино', 'Красное', 'Вино Тест', 'мл', 750, 0, 0, true, '', '', '', false],
+      ['Алкоголь', 'Ликёры', 'Ликёр Тест', 'мл', 700, 0, 0, true, '', '', '', false],
+      ['Вино', 'Креплёное', 'Портвейн Тест', 'мл', 750, 0, 0, true, '', '', '', false],
+      ['Заготовки (ПФ)', 'Сиропы и кордиалы', 'Сироп Тест', 'мл', 500, 0, 0, true, '', '', '', false],
+      ['Безалкогольное', 'Соки и воды', 'Сок Тест', 'мл', 1000, 0, 0, true, '', '', '', false],
+      ['Алкоголь', 'Крепкий', 'Джин Монки 47', 'мл', 700, 0, 0, true, '', '', '', false],
+    ],
+  });
+  const byName = n => itemsOf().find(it => it.name === n);
+  assert.equal(byName('Водка Тест').density, 0.94);
+  assert.equal(byName('Виски Тест').density, 0.945);
+  assert.equal(byName('Вино Тест').density, 0.99);
+  assert.equal(byName('Ликёр Тест').density, 1.08, '«Ликёры» с «ё»');
+  assert.equal(byName('Портвейн Тест').density, 1.03);
+  assert.equal(byName('Сироп Тест').density, 1.32);
+  assert.equal(byName('Сок Тест').density, 1.02);
+  // Вес тары есть, ручной плотности нет → справочная.
+  assert.equal(byName('Джин Монки 47').densitySource, 'справочная');
+  assert.equal(byName('Джин Монки 47').density, 0.94);
+  assert.equal(byName('Джин Монки 47').tare, 402);
+});
+
+test('нет веса тары — плотность может быть, но режим веса недоступен', () => {
+  state.ss = makeSs({
+    invRows: [['Алкоголь', 'Джин', 'Джин Тест', 'мл', 700, 0, 0, true, '', '', '', false]],
+  });
+  const gin = itemsOf().find(it => it.name === 'Джин Тест');
+  assert.equal(gin.tare, 0);
+  assert.equal(gin.density, 0.94, 'справочная известна');
+  const r = save(baseRec({ item: 'Джин Тест', full: 0, openMl: null, weight: 1240 }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /Вес тары не задан/);
+});
+
+test('нет ни веса, ни категории — плотность 0', () => {
+  state.ss = makeSs({
+    invRows: [['Продукты', 'Специи', 'Соль', 'г', 0, 0, 0, true, '', '', '', false]],
+  });
+  const salt = itemsOf().find(it => it.name === 'Соль');
+  assert.equal(salt.density, 0);
+  assert.equal(salt.tare, 0);
+});
+
+test('вес меньше пустой тары — ошибка «больше похоже на пустую бутылку»', () => {
+  state.ss = makeSs({ tareRows: [TARE_GIN] });
+  const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 300 }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /пустую бутылку/);
+});
+
+test('есть вес тары, но нет плотности — ошибка, а не выдуманное число', () => {
+  state.ss = makeSs({
+    tareRows: [['Перец', 700, 402, '', true]],
+    invRows: [['Продукты', 'Специи', 'Перец', 'мл', 700, 0, 0, true, '', '', '', false]],
+  });
+  const r = save(baseRec({ item: 'Перец', category: 'Продукты', full: 0, openMl: null, weight: 1240 }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /Нет плотности/);
+});
+
+test('плотность 1,9 вне диапазона: сервер сохраняет, не блокирует', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 402, 1.9, true]] });
+  const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1620 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 641); // (1620 − 402) / 1,9 = 641,05 → 641
+  assert.equal(lastCount()[17], 1.9);
+  assert.equal(lastCount()[18], 'ручная');
+});
+
+test('пустые строки «Тары» не ломают чтение', () => {
+  state.ss = makeSs({ tareRows: [['', '', '', '', ''], ['Джин Монки 47', 700, 402, 0.937, true]] });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.tare, 402);
+  assert.equal(gin.densitySource, 'ручная');
+});
+
+//  4. setupInventoryVolume(): шапки, перенос объёма из E, идемпотентность
+// =====================================================================
+test('setupInventoryVolume: шапки K/L/Q и заполнение K из E', () => {
+  // Лист без новых столбцов: как у владельца до настройки.
+  state.ss = new FakeSpreadsheet([
+    ['Лог', ['Время', 'Событие', 'Детали'], []],
+    ['Опись', INV_HEADERS, [
+      ['Алкоголь', 'Крепкий', 'Джин', 'мл', 700, 0, 0, true],
+      ['Алкоголь', 'Вино', 'Вино', 'мл', 750, 0, 0, true],
+      ['Продукты', 'Фрукты', 'Лайм', 'г', 0, 0, 0, true],
+      ['Продукты', 'Заморозка', 'Лёд', 'шт', 0, 0, 0, true],
+    ]],
+    ['Подсчёт', ['Дата', 'Инвентаризация'], []],
+  ]);
+  const msg = sandbox.setupInventoryVolume();
+  const set = state.ss.getSheetByName('Опись');
+  const cnt = state.ss.getSheetByName('Подсчёт');
+  assert.equal(set.get(1, 11), 'Объём бутылки, л');
+  assert.equal(set.get(1, 12), 'Объём не применяется');
+  assert.equal(cnt.get(1, 17), 'Объём бутылки, л');
+  assert.equal(set.get(2, 11), 0.7);
+  assert.equal(set.get(3, 11), 0.75);
+  assert.equal(set.get(4, 11), '', 'фрукты в граммах — без объёма');
+  assert.equal(set.get(5, 11), '', 'штуки — без объёма');
+  assert.match(msg, /Объём заполнен/);
+});
+
+test('setupInventoryVolume: заполненный K не затирается, повтор безопасен', () => {
+  state.ss = new FakeSpreadsheet([
+    ['Лог', ['Время', 'Событие', 'Детали'], []],
+    ['Опись', INV_HEADERS, [
+      ['Алкоголь', 'Крепкий', 'Джин', 'мл', 700, 0, 0, true, '', '', 1, false],
+    ]],
+    ['Подсчёт', COUNT_HEADERS, []],
+  ]);
+  sandbox.setupInventoryVolume();
+  const first = state.ss.getSheetByName('Опись').get(2, 11);
+  sandbox.setupInventoryVolume();
+  assert.equal(first, 1, 'ручной объём владельца остался');
+  assert.equal(state.ss.getSheetByName('Опись').get(2, 11), 1);
+  assert.equal(state.ss.getSheetByName('Опись').get(2, 12), false, 'галочка не превратилась в текст');
+});
+
+
+// =====================================================================
+//  5. setupTare(): лист «Тара» (5 колонок) и шапки R–U «Подсчёта»
+// =====================================================================
+test('setupTare: пустой лист старой схемы пересобирается под 5 колонок', () => {
+  state.ss = new FakeSpreadsheet([
+    ['Лог', ['Время', 'Событие', 'Детали'], []],
+    ['Опись', INV_HEADERS, [['Алкоголь', 'Крепкий', 'Джин', 'мл', 700, 0, 0, true]]],
+    ['Подсчёт', COUNT_HEADERS, []],
+    ['Тара', TARE_OLD_HEADERS, []],
+  ]);
+  const msg = sandbox.setupTare();
+  const tara = state.ss.getSheetByName('Тара');
+  const cnt = state.ss.getSheetByName('Подсчёт');
+  assert.equal(tara.get(1, 1), 'позиция');
+  assert.equal(tara.get(1, 2), 'объём_мл');
+  assert.equal(tara.get(1, 3), 'вес_пустой_г');
+  assert.equal(tara.get(1, 4), 'плотность_вручную');
+  assert.equal(tara.get(1, 5), 'активен');
+  assert.equal(tara.get(1, 6), '', 'лишних колонок нет');
+  assert.equal(cnt.get(1, 18), 'Плотность, г/мл');
+  assert.equal(cnt.get(1, 19), 'Источник плотности');
+  assert.equal(cnt.get(1, 20), 'Вес тары, г');
+  assert.equal(cnt.get(1, 21), 'Объём по весу, мл');
+  assert.match(msg, /Тара/);
+  // Повторный запуск ничего не ломает и не дублирует.
+  const again = sandbox.setupTare();
+  assert.match(again, /уже были/);
+  assert.equal(state.ss.getSheetByName('Тара').get(1, 3), 'вес_пустой_г');
+});
+
+test('setupTare: пустые строки с FALSE в «активен» не мешают пересборке', () => {
+  // В старом листе чекбоксы «активен» заполнены FALSE вниз — getLastRow()
+  // возвращает 1000, но позиций нет: лист всё равно считается пустым.
+  state.ss = new FakeSpreadsheet([
+    ['Лог', ['Время', 'Событие', 'Детали'], []],
+    ['Опись', INV_HEADERS, [['Алкоголь', 'Крепкий', 'Джин', 'мл', 700, 0, 0, true]]],
+    ['Подсчёт', COUNT_HEADERS, []],
+    ['Тара', TARE_OLD_HEADERS, [
+      ['', '', '', '', '', '', false, ''],
+      ['', '', '', '', '', '', false, ''],
+    ]],
+  ]);
+  sandbox.setupTare();
+  const tara = state.ss.getSheetByName('Тара');
+  assert.equal(tara.get(1, 3), 'вес_пустой_г', 'шапка пересобрана под 5 колонок');
+  assert.equal(tara.get(1, 5), 'активен');
+  assert.equal(tara.get(1, 6), '');
+});
+
+test('setupTare: лист с данными не пересобирается', () => {
+  state.ss = new FakeSpreadsheet([
+    ['Лог', ['Время', 'Событие', 'Детали'], []],
+    ['Опись', INV_HEADERS, [['Алкоголь', 'Крепкий', 'Джин', 'мл', 700, 0, 0, true]]],
+    ['Подсчёт', COUNT_HEADERS, []],
+    ['Тара', TARE_OLD_HEADERS, [['Джин', 700, 1058, 402, 0.937, '', true, 'x']]],
+  ]);
+  sandbox.setupTare();
+  const tara = state.ss.getSheetByName('Тара');
+  assert.equal(tara.get(1, 3), 'вес_полной_г', 'шапку с данными не трогаем');
+  assert.equal(tara.get(2, 3), 1058, 'данные на месте');
+});
+
+// =====================================================================
+//  Итог
+// =====================================================================
+const failed = results.filter(r => r[0] === 'fail');
+for (const [status, name, err] of results) {
+  if (status === 'ok') console.log('✓ ' + name);
+  else { console.log('✗ ' + name); console.log('   ' + (err && err.message || err)); }
+}
+console.log(`\n${results.length - failed.length}/${results.length} проверок пройдено`);
+if (failed.length) process.exit(1);

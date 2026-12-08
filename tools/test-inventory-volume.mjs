@@ -475,6 +475,60 @@ test('通用-строка (пустой объём): вес по умолчан�
   assert.equal(r.total, 891, '(1240 − 402) / 0,94 = 891,49 → 891');
 });
 
+test('партии: 0,7×1 + 0,5×1 = 1200 мл; разбивка в «Подсчёт»!V', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({
+    item: 'Джин Монки 47', full: 0, openMl: null, weight: null, volumeL: null,
+    parties: [{ volumeL: 0.7, full: 1 }, { volumeL: 0.5, full: 1 }],
+  }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 1200, '700 + 500 = 1200');
+  const row = lastCount();
+  assert.equal(row[10], 1200, 'K «Итого»');
+  assert.equal(row[7], 2, 'H «Полных» — сумма партий');
+  assert.equal(row[21], '0.7×1; 0.5×1', 'V «Партии»');
+  assert.equal(state.ss.getSheetByName('Подсчёт').get(1, 22), 'Партии', 'шапка V создана');
+  assert.equal(row[16], '', 'Q пуст: объёмы разные');
+  assert.equal(row[15].startsWith('id-'), true, 'ID по-прежнему в P');
+});
+
+test('партии по весу: у 0,7 и 0,5 своя тара и плотность, V — измеренные мл', () => {
+  state.ss = makeSs({
+    tareRows: [
+      ['Джин Монки 47', 700, 402, '', true, 1058], // ρ 0,937
+      ['Джин Монки 47', 500, 380, '', true, 850],  // ρ 0,94
+    ],
+  });
+  const r = save(baseRec({
+    item: 'Джин Монки 47', full: 0, openMl: null, weight: null, volumeL: null,
+    parties: [{ volumeL: 0.7, weight: 1240 }, { volumeL: 0.5, weight: 800 }],
+  }));
+  assert.equal(r.status, 'saved');
+  // (1240−402)/0,937 = 894; (800−380)/0,94 = 447; итого 1341.
+  assert.equal(r.total, 1341);
+  const row = lastCount();
+  assert.equal(row[10], 1341, 'K «Итого»');
+  assert.equal(row[21], '0.7×894мл; 0.5×447мл', 'V «Партии»');
+  assert.equal(row[18], '', 'S пуст: источники у партий разные');
+});
+
+test('одна партия по весу сохраняет прежние R–U и пишет V', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 402, '', true, 1058]] });
+  const r = save(baseRec({
+    item: 'Джин Монки 47', full: 0, openMl: null, weight: null, volumeL: null,
+    parties: [{ volumeL: 0.7, weight: 1240 }],
+  }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 894);
+  const row = lastCount();
+  assert.equal(row[16], 0.7, 'Q «Объём бутылки, л»');
+  assert.equal(row[17], 0.937, 'R «Плотность»');
+  assert.equal(row[18], 'расчётная', 'S «Источник»');
+  assert.equal(row[19], 402, 'T «Вес тары»');
+  assert.equal(row[20], 894, 'U «Объём по весу»');
+  assert.equal(row[21], '0.7×894мл', 'V «Партии»');
+});
+
 test('нет данных для объёма: вес выключен, подсказка про 0,7 л', () => {
   state.ss = makeSs({
     tareRows: [['Джин Монки 47', 500, 380, '', true, 850]], // только 0,5 л, без通用
@@ -758,6 +812,7 @@ test('setupTare: пустой лист старой схемы пересоби�
   assert.equal(cnt.get(1, 19), 'Источник плотности');
   assert.equal(cnt.get(1, 20), 'Вес тары, г');
   assert.equal(cnt.get(1, 21), 'Объём по весу, мл');
+  assert.equal(cnt.get(1, 22), 'Партии');
   assert.match(msg, /Тара/);
   // Повторный запуск ничего не ломает и не дублирует.
   const again = sandbox.setupTare();

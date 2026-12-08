@@ -2969,6 +2969,54 @@ function invTotal(item, full, openMl, weight, volumeMl = null, tare = item.tare,
   return Math.round((full * bottle + open) * 10) / 10;
 }
 
+/** Тара позиции для объёма: точный объём →通用-строка → null. */
+function invTareVariant(item, volumeMl) {
+  const variants = Array.isArray(item.tareVariants) ? item.tareVariants : [];
+  const ml = Math.round(Number(volumeMl) || 0);
+  if (ml > 0) {
+    const exact = variants.find(v =>
+      Math.round(Number(v.volumeMl) || 0) === ml && Number(v.tare) > 0);
+    if (exact) return exact;
+  }
+  return variants.find(v => !(Number(v.volumeMl) > 0) && Number(v.tare) > 0) || null;
+}
+
+/** Итог записи инвентаризации: с партиями — сумма партий, иначе как раньше. */
+function invRecordTotal(item, r) {
+  if (Array.isArray(r.parties) && r.parties.length) {
+    let total = 0;
+    for (const p of r.parties) {
+      const ml = p.volumeL > 0 ? Math.round(Number(p.volumeL) * 1000)
+        : (item.bottleL > 0 ? Math.round(item.bottleL * 1000) : (item.volume || 0));
+      if (p.weight !== null && p.weight !== undefined) {
+        const tv = invTareVariant(item, p.volumeL);
+        if (tv && tv.tare > 0 && tv.density > 0) {
+          total += Math.max(0, (Number(p.weight) - tv.tare) / tv.density);
+        }
+      } else {
+        total += (Number(p.full) || 0) * ml + (Number(p.openMl) || 0);
+      }
+    }
+    return Math.round(total * 10) / 10;
+  }
+  const v = r.volumeL !== null && r.volumeL !== undefined && r.volumeL !== ''
+    ? Number(r.volumeL) * 1000 : null;
+  return invTotal(item, r.full || 0, r.openMl ?? null, r.weight ?? null, v);
+}
+
+/** «0.7×1; 0.5×1» для истории/очереди из массива parties. */
+function invPartiesText(r) {
+  if (!Array.isArray(r.parties) || !r.parties.length) return '';
+  return r.parties.map(p => {
+    const vol = p.volumeL > 0 ? String(Number(p.volumeL)).replace('.', ',') + ' л' : 'любой';
+    if (p.kind === 'weight') return `${vol} × ${fmtNum(p.ml)} мл`;
+    let s = `${vol} × ${fmtNum(p.full || 0)}`;
+    if (p.openMl !== null && p.openMl !== undefined) s += ` + ${fmtNum(p.openMl)} мл`;
+    if (p.ml && p.kind !== 'full') s += ` = ${fmtNum(p.ml)} мл`;
+    return s;
+  }).join('; ');
+}
+
 /** «0.7» → «0,7», «1» → «1»: объём бутылки в литрах, точность до миллилитра. */
 function volumeText(litres) {
   const v = Math.round(Number(litres) * 1000) / 1000;
@@ -2977,6 +3025,9 @@ function volumeText(litres) {
 
 function invSummary(r) {
   if (r.category === 'Нет в описи') return `нет в описи, ${r.unit === 'шт' ? r.full : r.openMl} ${r.unit}`;
+  if (Array.isArray(r.parties) && r.parties.length) {
+    return `партии: ${invPartiesText(r)}`;
+  }
   // Запись «по весу»: полных 0, зато есть вес и плотность — показываем их.
   if (r.weight !== null && r.weight !== undefined &&
       (r.full || 0) === 0 && (r.openMl === null || r.openMl === undefined)) {
@@ -3016,11 +3067,7 @@ async function myCounts(location) {
   const map = new Map();
   for (const r of all) {
     const item = inv.items.find(it => it.category === r.category && it.name === r.item);
-    if (item) {
-      // Объём, с которым записали строку (если телефон его присылал).
-      const v = r.volumeL !== null && r.volumeL !== undefined && r.volumeL !== '' ? Number(r.volumeL) * 1000 : null;
-      map.set(r.category + '|' + r.item, invTotal(item, r.full || 0, r.openMl ?? null, r.weight ?? null, v));
-    }
+    if (item) map.set(r.category + '|' + r.item, invRecordTotal(item, r));
   }
   return map;
 }
@@ -3436,6 +3483,7 @@ function screenInvCount(item, prefill = null) {
     openMode: 'ml',      // как вводим остаток: 'ml' | 'openWeight'
     weight: '',          // «По весу», граммы (общий вес бутылки на весах)
     volumeL: defaultL > 0 ? defaultL : null,
+    parties: [],         // добавленные партии: {kind, volumeL, full, openMl, weight, ml}
   };
   const byBottle = () => state.mode === 'bottle' && state.volumeL !== null && state.volumeL > 0;
   /** Объём, по которому выбираем тару: 0 —通用-строка. */
@@ -3444,8 +3492,9 @@ function screenInvCount(item, prefill = null) {
     return Math.round(Number(state.volumeL) * 1000);
   }
   /** Точный объём →通用-строка; null — данных о таре для объёма нет. */
-  function tareNow() {
-    const ml = selectedVolumeMl();
+  function tareNowFor(volumeL) {
+    const ml = volumeAllowed && volumeL !== null && Number(volumeL) > 0
+      ? Math.round(Number(volumeL) * 1000) : 0;
     if (ml > 0) {
       const exact = tareVariants.find(v =>
         Math.round(Number(v.volumeMl) || 0) === ml && numOr0(v.tare) > 0);
@@ -3453,8 +3502,8 @@ function screenInvCount(item, prefill = null) {
     }
     return tareVariants.find(v => !(Number(v.volumeMl) > 0) && numOr0(v.tare) > 0) || null;
   }
-  function tareValues() {
-    const v = tareNow();
+  function tareValuesFor(volumeL) {
+    const v = tareNowFor(volumeL);
     return {
       variant: v,
       tare: v ? numOr0(v.tare) : 0,
@@ -3463,6 +3512,7 @@ function screenInvCount(item, prefill = null) {
       warn: v ? (v.densityWarn || '') : '',
     };
   }
+  function tareValues() { return tareValuesFor(state.volumeL); }
   const tareReadyNow = () => !isPiece && tareValues().tare > 0;
   const densityReadyNow = () => tareReadyNow() && tareValues().density > 0;
   const canWeighOpenNow = () => {
@@ -3500,6 +3550,87 @@ function screenInvCount(item, prefill = null) {
     return { has: true, w, ml: Math.round((w - t.tare) / t.density), tare: t.tare, error: '' };
   }
 
+  // ---- Партии: одна позиция может быть в бутылках разного объёма.
+  const partiesAllowed = () => !isPiece && state.mode !== 'ml' && volumeAllowed;
+  function partyVolumeMl(p) {
+    const v = p && Number(p.volumeL);
+    if (v > 0) return Math.round(v * 1000);
+    return item.bottleL > 0 ? Math.round(item.bottleL * 1000) : (item.volume > 0 ? item.volume : 0);
+  }
+  /** Миллилитры открытой части партии, взвешенной на весах. */
+  function partyMeasuredMl(p) {
+    if (!p || p.weight === null || p.weight === undefined) return 0;
+    const t = tareValuesFor(p.volumeL);
+    if (!(t.tare > 0) || !(t.density > 0)) return 0;
+    return Math.max(0, (Number(p.weight) - t.tare) / t.density);
+  }
+  function partyMl(p) {
+    if (!p) return 0;
+    if (p.kind === 'weight') return partyMeasuredMl(p);
+    let ml = (Number(p.full) || 0) * partyVolumeMl(p);
+    if (p.openMl !== null && p.openMl !== undefined) ml += Number(p.openMl) || 0;
+    if (p.weight !== null && p.weight !== undefined) ml += partyMeasuredMl(p);
+    return ml;
+  }
+  /** Текущий ввод как партия (ещё не добавленный в список). */
+  function draftParty() {
+    if (!partiesAllowed()) return { party: null, error: '' };
+    if (state.mode === 'weight') {
+      if (state.weight === '') return { party: null, error: '' };
+      const c = weightCalc();
+      if (c.error) return { party: null, error: c.error };
+      if (!c.has) return { party: null, error: '' };
+      return {
+        party: { kind: 'weight', volumeL: state.volumeL, full: 0, openMl: null, weight: c.w, ml: c.ml },
+        error: '',
+      };
+    }
+    const full = state.full === '' ? 0 : parseQty(state.full);
+    const open = state.open === '' ? null : parseQty(state.open);
+    if (full === 0 && (open === null || open === 0)) return { party: null, error: '' };
+    if (!(full >= 0) || !Number.isInteger(full)) return { party: null, error: 'Полных — целое число' };
+    if (open !== null && !(open >= 0)) return { party: null, error: 'Проверьте остаток' };
+    if (full > 0 && !byBottle()) return { party: null, error: 'Выберите объём закрытой бутылки' };
+    const p = { kind: 'full', volumeL: state.volumeL, full: full, openMl: null, weight: null, ml: 0 };
+    if (state.openMode === 'openWeight' && open !== null) p.weight = open;
+    else p.openMl = open;
+    p.ml = partyMl(p);
+    return { party: p, error: '' };
+  }
+  function partiesTotalMl() {
+    let total = state.parties.reduce((s, p) => s + partyMl(p), 0);
+    const d = draftParty();
+    if (d.party) total += d.party.ml;
+    return total;
+  }
+  function partiesTotalDisplay() {
+    const total = partiesTotalMl();
+    const anyWeight = state.mode === 'weight' ||
+      (state.mode === 'bottle' && state.openMode === 'openWeight') ||
+      state.parties.some(p => p.kind === 'weight' || p.weight !== null);
+    return anyWeight ? Math.round(total) : total;
+  }
+  function partyLabel(p) {
+    const vol = p && Number(p.volumeL) > 0
+      ? `${volumeText(p.volumeL)} ${volumeUnit}` : 'любой объём';
+    if (p.kind === 'weight') return `${vol} × ${fmtNum(Math.round(partyMl(p)))} мл`;
+    if (!p.full && p.openMl !== null && p.openMl !== undefined) {
+      return `${vol} × ${fmtNum(p.openMl)} мл`;
+    }
+    let s = `${vol} × ${fmtNum(p.full || 0)}`;
+    if (p.openMl !== null && p.openMl !== undefined) s += ` + ${fmtNum(p.openMl)} мл`;
+    if (p.weight !== null && p.weight !== undefined) s += ` + ${fmtNum(Math.round(partyMeasuredMl(p)))} мл`;
+    return s;
+  }
+  /** Партии к отправке: добавленные + текущий ввод, если он есть. */
+  function collectPartiesForSave() {
+    const list = state.parties.slice();
+    const d = draftParty();
+    if (d.error) return { error: d.error };
+    if (d.party) list.push(d.party);
+    return { parties: list };
+  }
+
   const totalEl = h('p', { class: 'total' });
   function update() {
     if (isPiece) {
@@ -3508,15 +3639,29 @@ function screenInvCount(item, prefill = null) {
       return;
     }
     if (state.mode === 'weight') {
+      const hasDraft = state.weight !== '';
+      const d = hasDraft ? draftParty() : { party: null, error: '' };
+      if (d.error) {
+        totalEl.replaceChildren('Проверьте вес', h('span', { class: 'total-calc' }, d.error));
+        return;
+      }
+      let total = partiesTotalMl();
+      total = Math.round(total);
+      const partyLine = state.parties.length
+        ? ` · партии: ${state.parties.map(partyLabel).join(' + ')}` : '';
+      if (!hasDraft) {
+        totalEl.replaceChildren(`Итого: ${fmtNum(total)} ${item.unit}`,
+          partyLine ? h('span', { class: 'total-calc' }, partyLine.slice(3)) : null);
+        return;
+      }
       const c = weightCalc();
-      if (!c.has) { totalEl.textContent = `Итого: 0 ${item.unit}`; return; }
       if (c.error) {
         totalEl.replaceChildren('Проверьте вес', h('span', { class: 'total-calc' }, c.error));
         return;
       }
-      totalEl.replaceChildren(`Итого: ${fmtNum(c.ml)} ${item.unit}`,
+      totalEl.replaceChildren(`Итого: ${fmtNum(total)} ${item.unit}`,
         h('span', { class: 'total-calc' },
-          `${fmtNum(c.w)} г − ${fmtNum(c.tare)} г тары = ${fmtNum(c.ml)} мл`));
+          `${fmtNum(c.w)} г − ${fmtNum(c.tare)} г тары = ${fmtNum(c.ml)} мл` + partyLine));
       return;
     }
     const full = state.full === '' ? 0 : parseQty(state.full);
@@ -3526,19 +3671,23 @@ function screenInvCount(item, prefill = null) {
       totalEl.replaceChildren(`Итого: ${fmtNum(open === null ? 0 : open)} ${item.unit}`);
       return;
     }
-    const volumeMl = byBottle() ? Math.round(state.volumeL * 1000) : null;
-    const tv = tareValues();
-    let t = invTotal(item, full, state.openMode === 'ml' ? open : null,
-      state.openMode === 'openWeight' ? open : null, volumeMl, tv.tare, tv.density);
-    // Остаток по весу — до целых мл: ровно так же округлит сервер в «Итого».
-    if (state.openMode === 'openWeight' && open !== null) t = Math.round(t);
-    // Вторая строка — как посчитано: «2 × 0,7 л + 150 мл».
+    const d = draftParty();
+    if (d.error) {
+      totalEl.replaceChildren('Проверьте цифры', h('span', { class: 'total-calc' }, d.error));
+      return;
+    }
+    let t = partiesTotalMl();
+    if (state.openMode === 'openWeight' || state.parties.some(p => p.kind === 'weight' || p.weight !== null)) {
+      t = Math.round(t);
+    }
+    // Вторая строка — как посчитано: «2 × 0,7 л + 150 мл» и партии.
     const add = [];
-    if (byBottle()) {
-      if (full) add.push(`${full} × ${volumeText(state.volumeL)} ${volumeUnit}`);
+    if (d.party) {
+      if (byBottle() && full) add.push(`${full} × ${volumeText(state.volumeL)} ${volumeUnit}`);
       if (state.openMode === 'ml' && open !== null && open > 0) add.push(`${fmtNum(open)} мл`);
       if (state.openMode === 'openWeight' && open !== null) add.push('остаток по весу');
     }
+    if (state.parties.length) add.push(`партии: ${state.parties.map(partyLabel).join(' + ')}`);
     totalEl.replaceChildren(`Итого: ${fmtNum(t)} ${item.unit}`,
       add.length ? h('span', { class: 'total-calc' }, add.join(' + ')) : null);
   }
@@ -3622,6 +3771,51 @@ function screenInvCount(item, prefill = null) {
     weightInfo.className = 'muted inv-weight-info' + (c.error ? ' bad' : dw ? ' warn' : '');
   }
 
+  // ---- Партии: накопленный список и кнопка «Добавить»
+  const partiesBox = h('div', { class: 'inv-parties' });
+  const partiesLabel = h('p', { class: 'label' }, 'Партии');
+  const partiesList = h('div', { class: 'inv-party-list' });
+  const partiesTotalEl = h('p', { class: 'inv-parties-total' });
+  const addPartyBtn = h('button', { class: 'secondary inv-add-party' }, 'Добавить партию');
+  partiesBox.append(partiesLabel, partiesList, partiesTotalEl);
+  addPartyBtn.addEventListener('click', () => {
+    const d = draftParty();
+    if (d.error) return toast(d.error, 'bad');
+    if (!d.party) return toast('Введите количество для партии', 'bad');
+    state.parties.push(d.party);
+    if (state.mode === 'weight') {
+      state.weight = '';
+      weightInput.value = '';
+    } else {
+      state.full = '';
+      state.open = '';
+      fullInput.value = '';
+      openInput.value = '';
+    }
+    drawFields();
+    update();
+  });
+  function drawParties() {
+    const allowed = partiesAllowed();
+    addPartyBtn.classList.toggle('hidden', !allowed);
+    const has = allowed && state.parties.length > 0;
+    partiesBox.classList.toggle('hidden', !has);
+    addPartyBtn.textContent = state.mode === 'weight' ? 'Добавить по весу' : 'Добавить партию';
+    if (!allowed) return;
+    if (has) {
+      partiesList.replaceChildren(...state.parties.map((p, i) => h('div', { class: 'inv-party' },
+        h('span', { class: 'inv-party-text' }, partyLabel(p)),
+        h('button', {
+          class: 'inv-party-del', title: 'Удалить партию', 'aria-label': 'Удалить партию',
+          onclick: () => { state.parties.splice(i, 1); drawFields(); update(); },
+        }, '✕'))));
+      partiesTotalEl.textContent = `Всего: ${fmtNum(partiesTotalDisplay())} ${item.unit}`;
+    } else {
+      partiesList.replaceChildren();
+      partiesTotalEl.textContent = '';
+    }
+  }
+
   // ---- Поля экрана: что показывать, зависит от способа
   const fields = h('div', {});
   function drawFields() {
@@ -3634,6 +3828,7 @@ function screenInvCount(item, prefill = null) {
       if (byBottle()) kids.push(h('p', { class: 'label' }, 'Полных (закрытых)'), stepper);
       if (canWeighOpenNow()) kids.push(subModeBox);
       kids.push(openLabel, openInput);
+      if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
     } else if (state.mode === 'ml') {
       if (modes.length > 1) kids.push(modeBox);
       kids.push(openLabel, openInput);
@@ -3653,6 +3848,7 @@ function screenInvCount(item, prefill = null) {
           'Плотность не задана — впишите «плотность_вручную» или заполните объём, вес полной и вес пустой в лист «Тара».';
         kids.push(densityHint);
       }
+      if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
     }
     fields.replaceChildren(...kids);
     drawModeChips();
@@ -3660,6 +3856,7 @@ function screenInvCount(item, prefill = null) {
     drawOpenLabel();
     drawVolume();
     drawWeightInfo();
+    drawParties();
   }
 
   const comment = h('textarea', { rows: '2', placeholder: 'Комментарий (необязательно)' });
@@ -3672,6 +3869,7 @@ function screenInvCount(item, prefill = null) {
       comment: comment.value.trim(),
     };
     const done = () => { toast('Записано'); back(); };
+    const hasAddedParties = partiesAllowed() && state.parties.length > 0;
 
     if (isPiece) {
       if (state.full === '') return toast('Введите количество (можно 0)', 'bad');
@@ -3683,6 +3881,14 @@ function screenInvCount(item, prefill = null) {
     }
 
     if (state.mode === 'weight') {
+      if (hasAddedParties) {
+        const cp = collectPartiesForSave();
+        if (cp.error) return toast(cp.error, 'bad');
+        if (!cp.parties.length) return toast('Добавьте партию', 'bad');
+        saveBtn.disabled = true;
+        await enqueue({ ...common, full: 0, openMl: null, weight: null, volumeL: null, parties: cp.parties });
+        return done();
+      }
       const t = tareValues();
       if (!(t.tare > 0)) return toast(missingTareText(), 'bad');
       if (!(t.density > 0)) {
@@ -3709,6 +3915,15 @@ function screenInvCount(item, prefill = null) {
       if (!(open >= 0)) return toast('Проверьте количество', 'bad');
       saveBtn.disabled = true;
       await enqueue({ ...common, full: 0, openMl: open, weight: null, volumeL: null });
+      return done();
+    }
+
+    if (hasAddedParties) {
+      const cp = collectPartiesForSave();
+      if (cp.error) return toast(cp.error, 'bad');
+      if (!cp.parties.length) return toast('Добавьте партию', 'bad');
+      saveBtn.disabled = true;
+      await enqueue({ ...common, full: 0, openMl: null, weight: null, volumeL: null, parties: cp.parties });
       return done();
     }
 

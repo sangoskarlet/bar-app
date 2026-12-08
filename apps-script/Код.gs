@@ -2512,6 +2512,100 @@ function savePhoto_(ss, sheet, auth, rec, id, created, received, comment) {
 }
 
 /**
+ * Текст разбивки по партиям для колонки «Подсчёт»!V:
+ *   «0.7×1; 0.5×1» — полные бутылки;
+ *   «0.7×894мл» — партия, взвешенная на весах;
+ *   «0.7×1+150мл» — полная + открытый остаток.
+ */
+function partiesText_(parties) {
+  return parties.map(function (p) {
+    const vol = String(p.volumeL).replace(/\.0+$/, '');
+    if (p.weight !== null && p.full === 0) return vol + '×' + p.measuredMl + 'мл';
+    if (p.full === 0 && p.openMl) return vol + '×' + Math.round(p.openMl) + 'мл';
+    let s = vol + '×' + p.full;
+    if (p.openMl) s += '+' + Math.round(p.openMl) + 'мл';
+    if (p.measuredMl !== null) s += '+' + p.measuredMl + 'мл';
+    return s;
+  }).join('; ');
+}
+
+/**
+ * Партии одной записи: [{volumeL, full?, openMl?, weight?}].
+ * Каждая партия независима: у весовой берётся тара и плотность ЕЁ объёма.
+ * Возвращает либо {error}, либо готовые поля для «Подсчёта».
+ */
+function prepareInventoryParties_(item, list) {
+  if (item.unit === 'шт') return { error: 'Партии не для штучных позиций' };
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const raw = list[i] || {};
+    const volumeL = Number(raw.volumeL);
+    if (!(volumeL > 0 && volumeL <= 10)) return { error: 'Некорректный объём в партии' };
+    const vol = Math.round(volumeL * 1000) / 1000;
+    const volumeMl = Math.round(vol * 1000);
+    const full = raw.full === '' || raw.full === null || raw.full === undefined ? 0 : Number(raw.full);
+    if (!(full >= 0 && full < 100000) || !Number.isInteger(full)) {
+      return { error: 'Некорректное количество в партии' };
+    }
+    const openMl = raw.openMl === '' || raw.openMl === null || raw.openMl === undefined ? null : Number(raw.openMl);
+    const weight = raw.weight === '' || raw.weight === null || raw.weight === undefined ? null : Number(raw.weight);
+    if (openMl !== null && !(openMl >= 0 && openMl < 100000)) return { error: 'Некорректный остаток в партии' };
+    if (weight !== null && !(weight >= 0 && weight < 100000)) return { error: 'Некорректный вес в партии' };
+    if (openMl !== null && weight !== null) return { error: 'В партии указаны и вес, и мл' };
+    if (!(full > 0) && openMl === null && weight === null) return { error: 'Пустая партия' };
+    let measuredMl = null, tareG = 0, density = 0, densitySource = '';
+    if (weight !== null) {
+      const tv = tareVariantFor_(item.tareVariants || [], volumeMl);
+      if (!tv || !(tv.tare > 0)) {
+        return { error: item.name + ': ' + missingTareWarn_(item, volumeMl) };
+      }
+      if (!(tv.density > 0)) {
+        return { error: tv.densityWarn || ('Нет плотности для ' + item.name) };
+      }
+      if (!(weight > tv.tare)) {
+        return {
+          error: 'Вес ' + weight + ' г не больше пустой тары ' + tv.tare +
+            ' г — больше похоже на пустую бутылку, проверьте вес',
+        };
+      }
+      measuredMl = Math.round((weight - tv.tare) / tv.density);
+      tareG = tv.tare;
+      density = tv.density;
+      densitySource = tv.densitySource || '';
+    }
+    const ml = full * volumeMl + (measuredMl !== null ? measuredMl : (openMl || 0));
+    out.push({
+      volumeL: vol, volumeMl: volumeMl, full: full, openMl: openMl, weight: weight,
+      measuredMl: measuredMl, tare: tareG, density: density, densitySource: densitySource, ml: ml,
+    });
+  }
+  if (!out.length) return { error: 'Нет партий' };
+  const sum = function (arr, f) { return arr.reduce(function (s, x) { return s + (f(x) || 0); }, 0); };
+  const anyWeight = out.some(function (p) { return p.weight !== null; });
+  const rawTotal = sum(out, function (p) { return p.ml; });
+  const total = anyWeight ? Math.round(rawTotal) : Math.round(rawTotal * 10) / 10;
+  const one = out.length === 1 ? out[0] : null;
+  const sameVol = out.every(function (p) { return p.volumeL === out[0].volumeL; });
+  const openTotal = sum(out, function (p) { return p.openMl; });
+  const weightTotal = sum(out, function (p) { return p.weight; });
+  return {
+    parties: out,
+    total: total,
+    full: sum(out, function (p) { return p.full; }),
+    openMl: openTotal > 0 ? openTotal : null,
+    weight: weightTotal > 0 ? weightTotal : null,
+    volumeL: one ? one.volumeL : null,
+    volumeMl: one ? one.volumeMl : null,
+    usedVolumeL: sameVol ? out[0].volumeL : '',
+    measuredMl: one && one.measuredMl !== null ? one.measuredMl : '',
+    densityCell: one && one.density > 0 ? Math.round(one.density * 1000) / 1000 : '',
+    tareCell: one && one.tare > 0 ? one.tare : '',
+    densitySourceCell: one && one.weight !== null ? one.densitySource : '',
+    partiesText: partiesText_(out),
+  };
+}
+
+/**
  * ИНВЕНТАРИЗАЦИЯ.
  * Бармен присылает: позицию, место, сколько полных бутылок и остаток в открытой
  * (либо в мл «на глаз»/по мерке, либо весом на весах в граммах).
@@ -2527,6 +2621,12 @@ function savePhoto_(ss, sheet, auth, rec, id, created, received, comment) {
  * 0.5): бармен выбирает его на экране подсчёта, потому что одна и та же позиция
  * приходит в литровых, 0,7 и 0,5. Выбранный объём пишется в «Подсчёт»!Q и участвует
  * в «Итого»; открытые бутылки (мл/вес) и штуки считаются как раньше.
+ *
+ * Несколько бутылок разного объёма в одной инвентаризации — массив rec.parties:
+ *   [{volumeL:0.7, full:1}, {volumeL:0.5, full:1}]
+ *   [{volumeL:0.7, weight:1240}, {volumeL:0.5, weight:900}]
+ * Тогда «Итого» — сумма партий, а разбивка пишется в «Подсчёт»!V.
+ * Старые записи без parties считаются как раньше — один объём на всё.
  *
  * Если тот же сотрудник пересчитал ту же позицию на том же месте —
  * старая строка помечается «Актуально = FALSE», в итог идёт новая.
@@ -2555,9 +2655,9 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     if (!item) return { id, status: 'error', error: 'Позиции нет в описи: ' + rec.item };
   }
 
-  const full = rec.full === '' || rec.full === null || rec.full === undefined ? 0 : Number(rec.full);
-  const openMl = rec.openMl === '' || rec.openMl === null || rec.openMl === undefined ? null : Number(rec.openMl);
-  const weight = rec.weight === '' || rec.weight === null || rec.weight === undefined ? null : Number(rec.weight);
+  let full = rec.full === '' || rec.full === null || rec.full === undefined ? 0 : Number(rec.full);
+  let openMl = rec.openMl === '' || rec.openMl === null || rec.openMl === undefined ? null : Number(rec.openMl);
+  let weight = rec.weight === '' || rec.weight === null || rec.weight === undefined ? null : Number(rec.weight);
   if (!(full >= 0 && full < 100000)) return { id, status: 'error', error: 'Некорректное число полных' };
   if (openMl !== null && !(openMl >= 0 && openMl < 100000)) return { id, status: 'error', error: 'Некорректный остаток' };
   if (weight !== null && !(weight >= 0 && weight < 100000)) return { id, status: 'error', error: 'Некорректный вес' };
@@ -2573,7 +2673,7 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     volumeL = null; // 0 и пусто — «не выбран», считаем по Описи, как раньше
   }
   if (item.unit === 'шт' || item.category === CUSTOM) volumeL = null;
-  const volumeMl = volumeL !== null ? Math.round(volumeL * 1000) : item.volume;
+  let volumeMl = volumeL !== null ? Math.round(volumeL * 1000) : item.volume;
   if (full > 0 && item.unit !== 'шт' && !item.volume && !rec.volumeL) {
     return { id, status: 'error', error: 'В описи нет объёма бутылки для ' + item.name };
   }
@@ -2622,17 +2722,37 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
   // Для записей по весу миллилитры округляем до целых: весы дают доли грамма,
   // а «Итого» и «Объём по весу» должны совпадать с тем, что видел бармен.
   const rawTotal = item.unit === 'шт' ? full : full * volumeMl + open;
-  const total = weight !== null ? Math.round(rawTotal) : Math.round(rawTotal * 10) / 10;
+  let total = weight !== null ? Math.round(rawTotal) : Math.round(rawTotal * 10) / 10;
   // В таблицу пишем фактический объём: даже если телефон его не прислал,
   // в «Подсчёте» видно, по какому объёму посчитана строка.
-  const usedVolumeL = item.unit !== 'шт' && item.category !== CUSTOM && volumeMl > 0
+  let usedVolumeL = item.unit !== 'шт' && item.category !== CUSTOM && volumeMl > 0
     ? Math.round((volumeMl / 1000) * 1000) / 1000
     : '';
   // Вес и всё, что к нему относится, — только когда реально взвешивали.
-  const measuredMl = weight !== null ? Math.round(open) : '';
-  const densityCell = weight !== null && density > 0 ? Math.round(density * 1000) / 1000 : '';
-  const tareCell = weight !== null && tareG > 0 ? tareG : '';
-  const densitySourceCell = weight !== null ? densitySource : '';
+  let measuredMl = weight !== null ? Math.round(open) : '';
+  let densityCell = weight !== null && density > 0 ? Math.round(density * 1000) / 1000 : '';
+  let tareCell = weight !== null && tareG > 0 ? tareG : '';
+  let densitySourceCell = weight !== null ? densitySource : '';
+
+  // Новый путь: несколько партий разного объёма в одной записи. Старый путь
+  // выше уже посчитал всё по rec.full/openMl/weight/volumeL; здесь заменяем
+  // итог и поля на партии. Нет parties — всё остаётся как раньше.
+  let partiesText = '';
+  if (Array.isArray(rec.parties) && rec.parties.length) {
+    const pp = prepareInventoryParties_(item, rec.parties);
+    if (pp.error) return { id, status: 'error', error: pp.error };
+    full = pp.full;
+    openMl = pp.openMl;
+    weight = pp.weight;
+    volumeMl = pp.volumeMl || item.volume;
+    total = pp.total;
+    usedVolumeL = pp.usedVolumeL;
+    measuredMl = pp.measuredMl;
+    densityCell = pp.densityCell;
+    tareCell = pp.tareCell;
+    densitySourceCell = pp.densitySourceCell;
+    partiesText = pp.partiesText;
+  }
 
   // Пересчёт: гасим прошлые строки этого сотрудника по этой позиции на этом месте
   const last = sheet.getLastRow();
@@ -2655,15 +2775,19 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
   // Дата | Инвентаризация | Сотрудник | Место | Категория | Вид | Позиция | Полных | Открытая, мл |
   // Открытая, вес г | Итого | Ед. | Актуально | Комментарий | Получено | ID | Объём бутылки, л |
   // Плотность, г/мл | Источник плотности | Вес тары, г | Объём по весу, мл
-  // Q–U добавлены в конец: все прежние столбцы остаются на своих местах,
+  // Q–V добавлены в конец: все прежние столбцы остаются на своих местах,
   // ID по-прежнему в P, формулы «Итога инвентаризации» не ломаются.
+  if (str_(sheet.getRange(1, 22).getValue()) !== 'Партии') {
+    sheet.getRange(1, 22).setValue('Партии').setFontWeight('bold');
+    sheet.setColumnWidth(22, 220);
+  }
   addRow_(sheet, [created, "'" + active, auth.name, location, "'" + item.category, item.kind ? "'" + item.kind : '',
     "'" + item.name, full, openMl === null ? '' : openMl, weight === null ? '' : weight,
     total, item.unit, true, invComment, received, "'" + id, usedVolumeL,
-    densityCell, densitySourceCell, tareCell, measuredMl]);
+    densityCell, densitySourceCell, tareCell, measuredMl, partiesText]);
   return { id, status: 'saved', total, volumeL: usedVolumeL === '' ? null : usedVolumeL,
     density: densityCell === '' ? null : densityCell, densitySource: densitySourceCell,
-    measuredMl: measuredMl === '' ? null : measuredMl };
+    measuredMl: measuredMl === '' ? null : measuredMl, parties: partiesText };
 }
 
 /**
@@ -2995,7 +3119,7 @@ function setupInventoryVolume() {
  * Обычно ничего запускать не нужно: пустой лист «Тара» создаётся сам при первом
  * чтении Описи, а прежняя пустая схема (вес полной, расчётная плотность,
  * ID записи) автоматически заменяется минимальной. Здесь лист приводится к
- * схеме принудительно и пишутся шапки «Подсчёт»!R–U: сюда уходят вес,
+ * схеме принудительно и пишутся шапки «Подсчёт»!R–V: сюда уходят вес,
  * плотность, источник и вычисленный объём каждой записи по весу.
  *
  * Повторный запуск безопасен. Лист «Тара» с данными не пересобирается.
@@ -3014,6 +3138,7 @@ function setupTare() {
     [19, 'Источник плотности', 150, 0],
     [20, 'Вес тары, г', 120, 0],
     [21, 'Объём по весу, мл', 140, 0],
+    [22, 'Партии', 220, 0],
   ];
   if (cnt) {
     newHeads.forEach(function (h) {
@@ -3028,7 +3153,7 @@ function setupTare() {
   SpreadsheetApp.flush();
 
   const msg = 'Готово. Лист «' + SHEETS.tare + '»: ' + heads.join(' | ') + '.' +
-    (cnt ? ' Шапки «Подсчёта» R–U: ' + (added.length ? added.join(', ') : 'уже были') + '.' : '') +
+    (cnt ? ' Шапки «Подсчёта» R–V: ' + (added.length ? added.join(', ') : 'уже были') + '.' : '') +
     ' Заполните «Тара»: объём, вес полной и вес пустой — плотность посчитается сама.';
   log_('Тара', 'setupTare: ' + msg);
   Logger.log(msg);

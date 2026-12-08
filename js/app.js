@@ -233,9 +233,6 @@ async function loadConfigOnce_() {
   const before = JSON.stringify(featuresMap());
   try {
     const fresh = await apiGet({ action: 'config' });
-    // Калибровки, которые ещё лежат в очереди, важнее серверных: телефон
-    // только что сохранил тару, но она ещё не дошла до таблицы.
-    try { await applyPendingTare(fresh); } catch (e) { console.warn('Тара из очереди не применена', e); }
     config = fresh;
     applyTheme();
     await db.put('kv', fresh, 'config');
@@ -3283,8 +3280,6 @@ function screenInventory() {
     const here = invItemsAt(loc);
     const voice = voiceButton(() => voiceInventory(here));
     const custom = q => h('button', { class: 'secondary', onclick: () => go(screenInvCustom, { name: q }) }, '+ Нет в описи');
-    // Калибровка тары — отдельной кнопкой: владелец просил вход и отсюда.
-    const calibrate = h('button', { class: 'secondary', onclick: () => go(screenTarePick) }, 'Калибровка тары (весы)');
 
     // Непустой запрос — результаты по всей описи с подписью раздела.
     if (invSearchUi.root.trim()) {
@@ -3313,13 +3308,13 @@ function screenInventory() {
       body.replaceChildren(voice, h('p', { class: 'label' }, cat),
         ...Object.entries(kinds).map(([kind, k]) => h('button', { class: 'row', onclick: () => go(screenInvItems, cat, kind || null) },
           h('span', {}, kind || 'Без раздела'), h('span', { class: k.done === k.total ? 'ok-text' : 'muted' }, `${k.done} / ${k.total}`))),
-        custom(), calibrate);
+        custom());
       return;
     }
     body.replaceChildren(voice, h('p', { class: 'label' }, 'Категория'),
       ...Object.entries(cats).map(([cat, c]) => h('button', { class: 'row', onclick: () => go(screenInvItems, cat, null) },
         h('span', {}, cat), h('span', { class: c.done === c.total ? 'ok-text' : 'muted' }, `${c.done} / ${c.total}`))),
-      custom(), calibrate);
+      custom());
   }
   search.addEventListener('input', () => { invSearchUi.root = search.value; draw(); });
   draw();
@@ -3395,8 +3390,8 @@ function screenInvItems(category, kind) {
  *                  вычитает вес пустой тары и делит на плотность.
  *
  *  Объём закрытой бутылки 1 / 0,7 / 0,5 — из Описи (см. прошлую доработку).
- *  Вес и плотность — из листа «Тара» (калибровка). Если позиция ещё не
- *  откалибрована, «По весу» не угадывает: «вес не настроен» + калибровка.
+ *  Вес и плотность — из листа «Тара», его ведёт владелец. Нет веса пустой
+ *  тары — «По весу» для позиции недоступен: поле неактивно и подсказка.
  *  Введённый вес не теряется при переключении способов.
  * ===================================================================== */
 function screenInvCount(item, prefill = null) {
@@ -3412,8 +3407,9 @@ function screenInvCount(item, prefill = null) {
   const tareEmpty = Number(item.tare) > 0 ? Number(item.tare) : 0;
   const density = Number(item.density) > 0 ? Number(item.density) : 0;
   const densitySource = item.densitySource || '';
-  const densityReady = tareEmpty > 0 && density > 0;
-  const canWeighOpen = !isPiece && tareEmpty > 0 && (item.unit === 'г' || density > 0);
+  const tareReady = !isPiece && tareEmpty > 0;   // заполнен «вес_пустой_г»
+  const densityReady = tareReady && density > 0; // есть ручная или справочная ρ
+  const canWeighOpen = tareReady && (item.unit === 'г' || density > 0);
   const densityWarn = densityReady && (density < 0.8 || density > 1.4);
   const modes = [];
   if (!isPiece) {
@@ -3430,16 +3426,6 @@ function screenInvCount(item, prefill = null) {
     weight: '',          // «По весу», граммы (общий вес бутылки на весах)
     volumeL: defaultL > 0 ? defaultL : null,
   };
-  // Возврат с калибровки: экран подсчёта приходит не с голосом, а со снимком
-  // введённого (prefill.mode) — выбранный способ и вес не теряются.
-  if (prefill && prefill.mode) {
-    state.mode = prefill.mode;
-    state.full = prefill.full || '';
-    state.open = prefill.open || '';
-    state.openMode = prefill.openMode || 'ml';
-    state.weight = prefill.weight || '';
-    if (prefill.volumeL !== null && prefill.volumeL !== undefined) state.volumeL = prefill.volumeL;
-  }
   const byBottle = () => state.mode === 'bottle' && state.volumeL !== null && state.volumeL > 0;
   const fmtIn = v => (v === null || v === undefined ? '' : String(v).replace('.', ','));
   function applyVoice(p) {
@@ -3449,18 +3435,7 @@ function screenInvCount(item, prefill = null) {
     else if (p.open !== null && p.open !== undefined) { state.openMode = 'ml'; state.open = fmtIn(p.open); }
     if (state.full !== '' && modes.includes('bottle')) state.mode = 'bottle';
   }
-  if (!(prefill && prefill.mode)) applyVoice(prefill);
-
-  /** Снимок состояния для возврата с калибровки (см. prefill.mode выше). */
-  function openCalibrate() {
-    const snap = {
-      mode: state.mode, full: state.full, open: state.open,
-      openMode: state.openMode, weight: state.weight, volumeL: state.volumeL,
-    };
-    const top = stack[stack.length - 1];
-    if (top && top[0] === screenInvCount) top[1] = [item, snap];
-    go(screenTareCalibrate, item);
-  }
+  applyVoice(prefill);
   const root = h('main', { class: 'screen' }, header(item.name));
 
   /** Вес → миллилитры. Ошибки — только когда поле не пустое. */
@@ -3468,7 +3443,7 @@ function screenInvCount(item, prefill = null) {
     if (state.weight === '') return { has: false, w: null, ml: null, error: '' };
     const w = parseQty(state.weight);
     if (!isFinite(w)) return { has: true, w: null, ml: null, error: 'Впишите вес числом' };
-    if (!densityReady) return { has: true, w, ml: null, error: 'Вес тары не настроен' };
+    if (!tareReady) return { has: true, w, ml: null, error: 'Вес тары не задан' };
     if (!(w > tareEmpty)) return { has: true, w, ml: null, error: 'Больше похоже на пустую бутылку, проверьте вес' };
     return { has: true, w, ml: Math.round((w - tareEmpty) / density), error: '' };
   }
@@ -3567,21 +3542,25 @@ function screenInvCount(item, prefill = null) {
         : 'Объём выбран вручную: в Описи он не задан.');
   }
 
-  // ---- «По весу»: поле веса и подсказка про тару
+  // ---- «По весу»: поле веса. Без веса тары режим для позиции выключен.
   const weightLabel = h('p', { class: 'label' }, 'Вес бутылки на весах, г');
-  const weightInput = h('input', { type: 'text', inputmode: 'decimal', placeholder: '0', class: 'qty big inv-weight', value: state.weight, oninput: e => { state.weight = e.target.value; drawWeightInfo(); update(); } });
+  const weightInput = h('input', {
+    type: 'text', inputmode: 'decimal', placeholder: densityReady ? '0' : '—',
+    class: 'qty big inv-weight', value: state.weight, disabled: !densityReady,
+    oninput: e => { state.weight = e.target.value; drawWeightInfo(); update(); },
+  });
   const weightInfo = h('p', { class: 'muted inv-weight-info' });
   const weightHint = h('p', { class: 'hint left inv-weight-hint' },
-    'Вес не настроен: взвесьте полную и пустую бутылку один раз — без этого приложение не знает, сколько весит пустая тара.');
-  const calibrateBtn = h('button', { class: 'secondary', onclick: openCalibrate }, 'Калибровать тару');
-  const calibrateLink = h('button', { class: 'secondary', onclick: openCalibrate }, 'Откалибровать заново');
+    'Вес тары не задан — заполните лист «Тара»: позиция и вес_пустой_г. Без этого режим веса для позиции не работает.');
+  const densityHint = h('p', { class: 'hint left inv-weight-hint' },
+    'Плотность не задана — впишите «плотность_вручную» в лист «Тара» (или проверьте категорию позиции).');
   function drawWeightInfo() {
     if (state.mode !== 'weight') return;
     if (!densityReady) { weightInfo.textContent = ''; weightInfo.className = 'muted inv-weight-info'; return; }
     const c = weightCalc();
     const parts = [`Тара ${fmtNum(tareEmpty)} г · плотность ${densityText(density)} (${densitySource || 'справочная'})`];
     if (c.error) parts.push(c.error);
-    if (densityWarn) parts.push(`плотность ${densityText(density)} вне обычного диапазона 0,8–1,4 — проверьте калибровку`);
+    if (densityWarn) parts.push(`плотность ${densityText(density)} вне обычного диапазона 0,8–1,4 — проверьте лист «Тара»`);
     weightInfo.textContent = parts.join(' · ');
     weightInfo.className = 'muted inv-weight-info' + (c.error ? ' bad' : densityWarn ? ' warn' : '');
   }
@@ -3603,8 +3582,8 @@ function screenInvCount(item, prefill = null) {
       kids.push(openLabel, openInput);
     } else {
       kids.push(modeBox, weightLabel, weightInput, weightInfo);
-      if (!densityReady) kids.push(weightHint, calibrateBtn);
-      else kids.push(calibrateLink);
+      if (!tareReady) kids.push(weightHint);
+      else if (!densityReady) kids.push(densityHint);
     }
     fields.replaceChildren(...kids);
     drawModeChips();
@@ -3635,7 +3614,8 @@ function screenInvCount(item, prefill = null) {
     }
 
     if (state.mode === 'weight') {
-      if (!densityReady) return toast('Сначала откалибруйте тару: взвесьте полную и пустую бутылку', 'bad');
+      if (!tareReady) return toast('Вес тары не задан — заполните лист «Тара» (позиция и вес_пустой_г)', 'bad');
+      if (!densityReady) return toast('Плотность не задана — впишите «плотность_вручную» в лист «Тара»', 'bad');
       const c = weightCalc();
       if (!c.has) return toast('Введите вес бутылки, г', 'bad');
       if (c.error) return toast(c.error, 'bad');
@@ -3706,237 +3686,6 @@ function screenInvCount(item, prefill = null) {
 /** «0.937» → «0,937» для плотности (та же запись, что у объёма). */
 function densityText(v) { return volumeText(v); }
 
-/**
- * Применить откалиброванную тару к позиции в config: вес пустой тары,
- * расчётная/ручная плотность и её источник. Используется и после сохранения
- * калибровки (сразу, не дожидаясь сети), и при повторной отправке очереди.
- */
-function applyTareToItem(item, { fullG, emptyG, volumeMl, manual }) {
-  if (!item) return;
-  const vol = Number(volumeMl) > 0 ? Number(volumeMl)
-    : Number(item.tareVolumeMl || item.volume || 0);
-  const full = Number(fullG) > 0 ? Number(fullG) : 0;
-  const empty = Number(emptyG) > 0 ? Number(emptyG) : 0;
-  const man = Number(manual) > 0 ? Number(manual) : 0;
-  const calc = full > 0 && empty > 0 && vol > 0
-    ? Math.round(((full - empty) / vol) * 1000) / 1000 : 0;
-  item.tare = empty;
-  item.tareFull = full;
-  item.tareVolumeMl = vol;
-  item.densityCalc = calc;
-  item.densityManual = man;
-  if (man > 0) { item.density = man; item.densitySource = 'ручная'; }
-  else if (calc > 0) { item.density = calc; item.densitySource = 'расчётная'; }
-  else if (item.densityRef > 0) { item.density = item.densityRef; item.densitySource = 'справочная'; }
-  else { item.density = 0; item.densitySource = ''; }
-}
-
-/** Сохранить справочник в кэш телефона после локальной правки тары. */
-async function saveConfigCache() {
-  try { if (config) await db.put('kv', config, 'config'); }
-  catch (e) { console.warn('Справочник не сохранён', e); }
-}
-
-/** Замер из записи калибровки: средние веса, объём, ручная плотность. */
-function tareFromRecord(r) {
-  const pairs = Array.isArray(r.pairs) ? r.pairs : [];
-  const fulls = [], empties = [];
-  pairs.forEach(p => {
-    const f = Number(p && p.full), e = Number(p && p.empty);
-    if (f > 0 && e > 0) { fulls.push(f); empties.push(e); }
-  });
-  if (!fulls.length || !empties.length) return null;
-  const avg = arr => arr.reduce((s, v) => s + v, 0) / arr.length;
-  return {
-    fullG: avg(fulls), emptyG: avg(empties),
-    volumeMl: Number(r.volumeMl) > 0 ? Number(r.volumeMl) : 0,
-    manual: Number(r.densityManual) > 0 ? Number(r.densityManual) : 0,
-  };
-}
-
-/**
- * Калибровки из очереди, которые ещё не дошли до таблицы, применяем к config:
- * иначе после смены сети телефон показал бы «вес не настроен» до следующей
- * выгрузки. Ошибки не должны мешать загрузке справочника.
- */
-async function applyPendingTare(cfg) {
-  const items = (cfg && cfg.inventory && cfg.inventory.items) || [];
-  if (!items.length) return;
-  let queue = [];
-  try { queue = await listQueue(); } catch (e) { return; }
-  for (const r of queue) {
-    if (r.type !== 'tare' || r.status === 'rejected') continue;
-    const item = items.find(it => it.name === r.item && (!r.category || it.category === r.category));
-    const t = item && tareFromRecord(r);
-    if (t) applyTareToItem(item, t);
-  }
-}
-
-/** Список позиций для калибровки: только те, у кого есть объём бутылки. */
-function screenTarePick() {
-  const root = h('main', { class: 'screen' }, header('Калибровка тары'));
-  const search = h('input', { type: 'search', class: 'search', autocomplete: 'off', placeholder: 'Найти позицию: название или раздел' });
-  const body = h('div', {});
-  const items = invScope().items.filter(it =>
-    it.unit !== 'шт' && it.noVolume !== true && (it.volume > 0 || it.bottleL > 0));
-  root.append(
-    h('p', { class: 'hint left' }, 'Взвесьте полную и пустую бутылку на кухонных весах — приложение посчитает плотность и запомнит тару. Тара нужна только для ввода по весу.'),
-    search, body,
-  );
-  function draw() {
-    const q = search.value.trim();
-    const list = q ? invSearch(items, q).list : items.slice(0, INV_SEARCH_LIMIT);
-    body.replaceChildren(...(list.length ? list.map(it => {
-      const ready = Number(it.tare) > 0 && Number(it.density) > 0;
-      const sub = ready
-        ? `тара ${fmtNum(it.tare)} г · ρ ${densityText(it.density)} (${it.densitySource})`
-        : (Number(it.densityRef) > 0
-          ? `весов нет · справочная ρ ${densityText(it.densityRef)}`
-          : 'вес не настроен');
-      return h('button', { class: 'row', onclick: () => go(screenTareCalibrate, it) },
-        h('span', { class: 'row-main' },
-          h('span', { class: 'row-title' }, it.name),
-          h('span', { class: 'row-sub' }, sub)),
-        h('span', { class: ready ? 'ok-text' : 'muted' }, ready ? '✓' : '—'));
-    }) : [h('p', { class: 'hint' }, 'Ничего не найдено')]));
-  }
-  search.addEventListener('input', draw);
-  draw();
-  return root;
-}
-
-/**
- * Калибровка тары позиции: до трёх замеров «полная / пустая», ручная
- * плотность (необязательно) и явный итог — какое значение пойдёт в расчёт.
- * Сохраняет в лист «Тара» и сразу применяет к config, чтобы ввод по весу
- * заработал без ожидания сети.
- */
-function screenTareCalibrate(item) {
-  const root = h('main', { class: 'screen' }, header('Калибровка тары'));
-  const volumeMl = Math.round(Number(item.tareVolumeMl || item.volume || 0) ||
-    (Number(item.bottleL || 0) * 1000));
-  const densRef = Number(item.densityRef) > 0 ? Number(item.densityRef) : 0;
-  const pairs = [{ full: '', empty: '' }];
-  const manual = { value: item.densityManual > 0 ? String(item.densityManual).replace('.', ',') : '' };
-  const manualInput = h('input', {
-    type: 'text', inputmode: 'decimal', placeholder: 'например 0,937', class: 'qty',
-    value: manual.value,
-    oninput: e => { manual.value = e.target.value; updateResult(); },
-  });
-  const pairsBox = h('div', { class: 'tare-pairs' });
-  const resultEl = h('p', { class: 'inv-tare-result' });
-  const detailEl = h('p', { class: 'muted inv-tare-detail' });
-  const addPairBtn = h('button', {
-    class: 'secondary',
-    onclick: () => { if (pairs.length < 3) { pairs.push({ full: '', empty: '' }); drawPairs(); } },
-  }, '+ Ещё замер');
-  const saveBtn = h('button', { class: 'primary' }, 'Сохранить тару');
-
-  /** Средние веса и расчётная плотность по заполненным замерам. */
-  function calcPairs() {
-    const fulls = [], empties = [];
-    for (const p of pairs) {
-      const f = parseQty(p.full), e = parseQty(p.empty);
-      if (f > 0 && e > 0) { fulls.push(f); empties.push(e); }
-    }
-    if (!fulls.length) return null;
-    const avg = arr => arr.reduce((s, v) => s + v, 0) / arr.length;
-    const fullG = avg(fulls), emptyG = avg(empties);
-    return {
-      fullG, emptyG, count: fulls.length,
-      calc: volumeMl > 0 && fullG > emptyG
-        ? Math.round(((fullG - emptyG) / volumeMl) * 1000) / 1000 : 0,
-      bad: fullG <= emptyG,
-    };
-  }
-  function manualValue() {
-    const v = manual.value === '' ? 0 : parseQty(manual.value);
-    return isFinite(v) && v > 0 ? v : 0;
-  }
-  function updateResult() {
-    const c = calcPairs();
-    const man = manualValue();
-    const parts = [];
-    if (c) {
-      parts.push(`Средние: полная ${fmtNum(c.fullG)} г, пустая ${fmtNum(c.emptyG)} г`);
-      if (c.bad) parts.push('полная легче пустой — проверьте весы');
-      else if (c.calc > 0) parts.push(`ρ ${densityText(c.calc)} по ${c.count} замер${c.count === 1 ? 'у' : 'ам'}`);
-      else parts.push('объём бутылки не задан — ρ не посчитать');
-    }
-    detailEl.textContent = parts.join(' · ');
-    let text;
-    if (man > 0) text = `В расчёт пойдёт: ${densityText(man)} — ручная плотность`;
-    else if (c && c.calc > 0) text = `В расчёт пойдёт: ${densityText(c.calc)} — расчётная`;
-    else if (densRef > 0) text = `В расчёт пойдёт: ${densityText(densRef)} — справочная по категории (весов пока нет)`;
-    else text = 'В расчёт пока нечего взять: введите веса или плотность';
-    resultEl.textContent = text;
-    resultEl.className = 'inv-tare-result' + (man > 0 ? ' manual' : (c && c.calc > 0) ? ' calc' : ' ref');
-  }
-  function drawPairs() {
-    pairsBox.replaceChildren(...pairs.map((p, i) => h('div', { class: 'tare-pair' },
-      h('div', { class: 'tare-pair-head' },
-        h('p', { class: 'label' }, `Замер ${i + 1}`),
-        i > 0 ? h('button', {
-          class: 'x', 'aria-label': 'Убрать замер',
-          onclick: () => { pairs.splice(i, 1); drawPairs(); },
-        }, '✕') : null),
-      h('div', { class: 'tare-pair-grid' },
-        h('label', { class: 'tare-field' }, h('span', {}, 'Полная, г'),
-          h('input', {
-            type: 'text', inputmode: 'decimal', placeholder: '1058', class: 'qty tare-full', value: p.full,
-            oninput: e => { p.full = e.target.value; updateResult(); },
-          })),
-        h('label', { class: 'tare-field' }, h('span', {}, 'Пустая, г'),
-          h('input', {
-            type: 'text', inputmode: 'decimal', placeholder: '402', class: 'qty tare-empty', value: p.empty,
-            oninput: e => { p.empty = e.target.value; updateResult(); },
-          }))))));
-    addPairBtn.classList.toggle('hidden', pairs.length >= 3);
-    updateResult();
-  }
-
-  saveBtn.addEventListener('click', async () => {
-    if (!(volumeMl > 0)) return toast('У позиции не задан объём бутылки — впишите его в «Описи»', 'bad');
-    const prepared = [];
-    for (let i = 0; i < pairs.length; i++) {
-      const f = parseQty(pairs[i].full), e = parseQty(pairs[i].empty);
-      const filled = pairs[i].full !== '' || pairs[i].empty !== '';
-      if (!filled) continue;
-      if (!(f > 0 && e > 0)) return toast(`В замере ${i + 1} нужны оба веса`, 'bad');
-      if (!(f > e)) return toast(`В замере ${i + 1} полная бутылка легче пустой`, 'bad');
-      prepared.push({ full: f, empty: e });
-    }
-    if (!prepared.length) return toast('Введите хотя бы один замер: полная и пустая бутылка', 'bad');
-    const man = manualValue();
-    if (manual.value !== '' && !(man > 0)) return toast('Проверьте плотность вручную', 'bad');
-    if (man > 0 && !(man >= 0.2 && man <= 3)) return toast('Плотность вне разумных пределов', 'bad');
-    const c = calcPairs();
-    saveBtn.disabled = true;
-    await enqueue({
-      type: 'tare', name: session.name, pin: session.pin,
-      item: item.name, category: item.category,
-      volumeMl, pairs: prepared, densityManual: man > 0 ? man : null,
-    });
-    applyTareToItem(item, { fullG: c.fullG, emptyG: c.emptyG, volumeMl, manual: man });
-    await saveConfigCache();
-    toast(man > 0 ? 'Тара сохранена: плотность ручная' : `Тара сохранена: ${densityText(c.calc)}`);
-    back();
-  });
-
-  drawPairs();
-  root.append(
-    h('p', { class: 'muted' }, [item.category, item.kind,
-      volumeMl > 0 ? `объём ${fmtNum(volumeMl)} мл` : 'объём не задан'].filter(Boolean).join(' · ')),
-    h('p', { class: 'hint left' }, 'Взвесьте полную бутылку, затем пустую. Можно до трёх замеров — приложение усреднит: партии стекла гуляют.'),
-    volumeMl > 0 ? pairsBox : h('p', { class: 'hint left bad' }, 'У позиции не задан объём бутылки. Впишите его в «Описи»: столбец «Объём бутылки, л» или старый «Объём тары», и вернитесь.'),
-    addPairBtn,
-    h('p', { class: 'label' }, 'Плотность вручную, г/мл (необязательно)'),
-    manualInput,
-    resultEl, detailEl,
-    volumeMl > 0 ? saveBtn : null,
-  );
-  return root;
-}
 
 // =====================================================================
 //  АКТЫ ПЕРЕРАБОТКИ
@@ -5725,11 +5474,6 @@ function describe(r) {
   }
   if (r.type === 'processingClose') return `Закрытие акта · ${r.act} · выход ${r.qty} ${r.unit}`;
   if (r.type === 'inventory') return `Инвентаризация · ${r.location} · ${r.item} · ${invSummary(r)}`;
-  if (r.type === 'tare') {
-    const pairs = Array.isArray(r.pairs) ? r.pairs.length : 0;
-    const man = Number(r.densityManual) > 0;
-    return `Калибровка тары · ${r.item} · замеров: ${pairs}` + (man ? ` · ρ ${volumeText(r.densityManual)} (ручная)` : '');
-  }
   return r.type;
 }
 

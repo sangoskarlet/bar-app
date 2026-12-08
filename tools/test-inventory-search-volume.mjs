@@ -204,8 +204,6 @@ async function main() {
       total: ((document.querySelector('.screen .total') || {}).textContent || ''),
       labels: [...document.querySelectorAll('.screen .label')].map(l => (l.textContent || '').trim()),
       weightInfo: ((document.querySelector('.screen .inv-weight-info') || {}).textContent || ''),
-      tareResult: ((document.querySelector('.screen .inv-tare-result') || {}).textContent || ''),
-      tareDetail: ((document.querySelector('.screen .inv-tare-detail') || {}).textContent || ''),
       toast: ((document.querySelector('.toast') || {}).textContent || ''),
       search: (document.querySelector('.screen input.search') || {}).value,
       body: (document.querySelector('.screen') || {}).innerText || '',
@@ -431,66 +429,57 @@ async function main() {
     assert(s.labels.includes('Количество, шт'), 'штуки — «Количество, шт»: ' + JSON.stringify(s.labels));
 
     // =================================================================
-    //  5. Ввод по весу: калибровка, подсчёт, предупреждение, ошибка
+    //  5. Ввод по весу: данные только из листа «Тара», без калибровки
     // =================================================================
     await back();
     await waitFor('document.querySelector(".screen input.search")', 15000, 'раздел после штук');
+
+    // Позиция без веса тары: поле веса неактивно, есть подсказка, кнопок
+    // калибровки больше нет.
     await setValue('.screen input.search', 'бифитер');
     await clickByText('.screen .row', 'Джин Бифитер');
     await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Джин Бифитер")',
       15000, 'подсчёт бифитера');
-
-    // Позиция без тары: «По весу» не угадывает, а зовёт калибровать.
     await clickByText('.screen .inv-modes .chip', 'По весу');
     s = await readScreen();
-    assert(/Вес не настроен/.test(norm(s.body)), 'без тары — подсказка «вес не настроен»: ' + norm(s.body).slice(0, 200));
-    assert([...s.labels, ...(await evaluate('[...document.querySelectorAll(".screen button")].map(b => b.textContent.trim())'))]
-      .includes('Калибровать тару'), 'есть кнопка калибровки');
+    assert(/Вес тары не задан/.test(norm(s.body)), 'без веса тары — подсказка: ' + norm(s.body).slice(0, 200));
+    assert(/заполните лист «Тара»/.test(norm(s.body)), 'подсказка про лист «Тара»: ' + norm(s.body).slice(0, 200));
+    assert(await evaluate('document.querySelector(".screen .inv-weight").disabled'), 'поле веса неактивно');
+    assert(!(await evaluate('[...document.querySelectorAll(".screen button")].some(b => /Калибров/.test(b.textContent))')),
+      'кнопки калибровки нет');
+    await shot('11-weight-tara-missing.png');
+    await back();
 
-    await clickByText('button', 'Калибровать тару');
-    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Калибровка тары")',
-      15000, 'экран калибровки');
-    assert((await evaluate('document.querySelectorAll(".screen .tare-pair").length')) === 1, 'сначала один замер');
-    await setValue('.screen .tare-full', '1058');
-    await setValue('.screen .tare-empty', '402');
+    // Джин с весом пустой 402 г и ручной ρ 0,937 из «Тары»: 1240 г → 894 мл.
+    await waitFor('document.querySelector(".screen input.search")', 15000, 'раздел после бифитера');
+    await setValue('.screen input.search', 'джин монки');
+    await clickByText('.screen .row', 'Джин Монки 47');
+    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Джин Монки 47")',
+      15000, 'подсчёт джина');
+    await clickByText('.screen .inv-modes .chip', 'По весу');
     s = await readScreen();
-    assert(/0,937/.test(norm(s.tareResult)), 'плотность (1058−402)/700 = 0,937: ' + norm(s.tareResult));
-    assert(/расчётная/.test(norm(s.tareResult)), 'источник — расчётная: ' + norm(s.tareResult));
-
-    // Второй замер — одинаковый: средние не меняются, плотность та же.
-    await clickByText('button', '+ Ещё замер');
-    s = await readScreen();
-    assert((await evaluate('document.querySelectorAll(".screen .tare-pair").length')) === 2, 'добавился второй замер');
-    await setValue('.screen .tare-full', '1058', 1);
-    await setValue('.screen .tare-empty', '402', 1);
-    s = await readScreen();
-    assert(/0,937/.test(norm(s.tareResult)), 'среднее по двум замерам — 0,937: ' + norm(s.tareResult));
-    assert(/по 2 замерам/.test(norm(s.tareDetail)), 'в подписи видно усреднение: ' + norm(s.tareDetail));
-    await shot('11-calibration.png');
-
-    await clickByText('button', 'Сохранить тару');
-    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Джин Бифитер")',
-      15000, 'возврат к подсчёту');
-    s = await readScreen();
-    assert(!/Вес не настроен/.test(norm(s.body)), 'после калибровки вес готов');
-    // Введённый вес не теряется при переключении способов: заполним и сходим в «В мл».
+    assert(/Тара 402 г/.test(norm(s.weightInfo)), 'вес тары из листа: ' + norm(s.weightInfo));
+    assert(/0,937/.test(norm(s.weightInfo)) && /ручная/.test(norm(s.weightInfo)),
+      'ручная плотность из листа: ' + norm(s.weightInfo));
+    assert(!(await evaluate('document.querySelector(".screen .inv-weight").disabled')), 'поле веса активно');
     await setValue('.screen .inv-weight', '1240');
     s = await readScreen();
     assert(/Итого: 894 мл/.test(norm(s.total)), '1240 г → 894 мл: ' + norm(s.total));
+    assert(/1 240 г − 402 г тары = 894 мл/.test(norm(s.total)), 'расшифровка: ' + norm(s.total));
+    // Введённый вес не теряется при переключении способов.
     await clickByText('.screen .inv-modes .chip', 'В мл');
-    s = await readScreen();
     await clickByText('.screen .inv-modes .chip', 'По весу');
     s = await readScreen();
-    const kept = await evaluate('document.querySelector(".screen .inv-weight").value');
-    assert(kept === '1240', 'вес сохранился при переключении способов: ' + JSON.stringify(kept));
-    assert(/Итого: 894 мл/.test(norm(s.total)), 'и итог тот же: ' + norm(s.total));
+    const keptWeight = await evaluate('document.querySelector(".screen .inv-weight").value');
+    assert(keptWeight === '1240', 'вес сохранился при переключении способов: ' + JSON.stringify(keptWeight));
+    assert(/Итого: 894 мл/.test(norm(s.total)), 'итог тот же: ' + norm(s.total));
     await shot('12-count-weight.png');
 
     await clickByText('button', 'Сохранить');
     await waitFor('document.querySelector(".screen input.search")', 15000, 'возврат в раздел');
     s = await readScreen();
-    const beefeaterRow = s.rows.find(r => r.title === 'Джин Бифитер');
-    assert(beefeaterRow && /894/.test(norm(beefeaterRow.value)), 'записано по весу: ' + JSON.stringify(beefeaterRow));
+    const ginWeightRow = s.rows.find(r => r.title === 'Джин Монки 47');
+    assert(ginWeightRow && /894/.test(norm(ginWeightRow.value)), 'записано по весу: ' + JSON.stringify(ginWeightRow));
 
     // В записи есть вес, плотность, источник и миллилитры.
     await evaluate(`(() => { document.getElementById('status').click(); return true; })()`);
@@ -498,7 +487,7 @@ async function main() {
     const tareQueueText = await evaluate('document.querySelector(".screen").innerText');
     assert(/по весу 1240 г/.test(norm(tareQueueText)), 'в записи есть вес: ' + norm(tareQueueText).slice(0, 300));
     assert(/ρ 0,937/.test(norm(tareQueueText)), 'в записи есть плотность');
-    assert(/расчётная/.test(norm(tareQueueText)), 'в записи есть источник плотности');
+    assert(/ручная/.test(norm(tareQueueText)), 'в записи есть источник плотности');
     assert(/894 мл/.test(norm(tareQueueText)), 'в записи есть вычисленный объём');
     await shot('13-queue-tare.png');
     await back();
@@ -518,7 +507,6 @@ async function main() {
     s = await readScreen();
     assert(/Итого: 632 мл/.test(norm(s.total)), '1620 г при ρ 1,9 → 632 мл: ' + norm(s.total));
     await shot('14-weight-warning.png');
-    // Сохранить с такой плотностью можно — предупреждение не блокирует.
     await clickByText('button', 'Сохранить');
     await waitFor('document.querySelector(".screen input.search")', 15000, 'возврат после рома');
 
@@ -539,7 +527,7 @@ async function main() {
     assert((await evaluate('document.querySelector(".screen h1").textContent')).includes('Ром'), 'остались на экране подсчёта');
     await back();
 
-    // Справочная плотность по категории: весов нет, но ρ вина известна.
+    // Справочная плотность по категории: у вина ручной плотности нет.
     await waitFor('document.querySelector(".screen input.search")', 15000, 'раздел после ошибки');
     await setValue('.screen input.search', 'вино розовое');
     await clickByText('.screen .row', 'Вино Розовое Прованс');
@@ -551,22 +539,15 @@ async function main() {
       'плотность справочная по категории: ' + norm(s.weightInfo));
     await back();
 
-    // Калибровка доступна и с главного экрана инвентаризации.
+    // Калибровки больше нет: на главном экране инвентаризации её кнопки нет.
     // Уровни: подсчёт → вид → категория → корень инвентаризации.
     await back();
     await back();
     await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent === "Инвентаризация"',
       15000, 'корень инвентаризации');
-    assert(await evaluate('[...document.querySelectorAll(".screen button")].some(b => b.textContent.includes("Калибровка тары"))'),
-      'кнопка калибровки на главном экране инвентаризации');
-    await clickByText('button', 'Калибровка тары');
-    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Калибровка тары")',
-      15000, 'список для калибровки');
-    s = await readScreen();
-    assert(s.rows.length > 0 && s.rows.some(r => /Джин Бифитер/.test(r.title)), 'в списке есть позиции');
-    assert(s.rows.some(r => /0,937/.test(r.sub)), 'у откалиброванной позиции видна плотность: ' + JSON.stringify(s.rows.slice(0, 3)));
+    assert(!(await evaluate('[...document.querySelectorAll(".screen button")].some(b => /Калибров/.test(b.textContent))')),
+      'кнопки калибровки на главном экране инвентаризации нет');
 
-    // =================================================================
     //  6. Много совпадений: лимит 50 и подпись
     // =================================================================
     await resetUi('invmany=1');

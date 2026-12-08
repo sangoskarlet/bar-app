@@ -328,43 +328,42 @@ function demoRefDensity(category, kind, name) {
   return 0;
 }
 
-/** Досчитывает плотность и источник так же, как сервер в inventoryItems_. */
+/**
+ * Досчитывает плотность и источник так же, как сервер в inventoryItems_:
+ * из «Тары» приходит только вес пустой бутылки и (необязательно) ручная
+ * плотность; иначе — справочная по категории.
+ */
 function demoInventoryItems(base) {
   return base.map(it => {
-    const vol = it.volume > 0 ? it.volume : 0;
     const tare = it.tare > 0 ? it.tare : 0;
-    const full = it.tareFull > 0 ? it.tareFull : 0;
     const ref = demoRefDensity(it.category, it.kind, it.name);
-    const calc = full > 0 && tare > 0 && vol > 0
-      ? Math.round(((full - tare) / vol) * 1000) / 1000 : 0;
     const manual = it.densityManual > 0 ? it.densityManual : 0;
-    const density = manual > 0 ? manual : calc > 0 ? calc : ref;
-    const densitySource = manual > 0 ? 'ручная' : calc > 0 ? 'расчётная' : ref > 0 ? 'справочная' : '';
-    return Object.assign({}, it, {
-      tare, tareFull: full, tareVolumeMl: vol,
-      density, densityCalc: calc, densityManual: manual, densityRef: ref, densitySource,
-    });
+    const density = manual > 0 ? manual : ref;
+    const densitySource = manual > 0 ? 'ручная' : ref > 0 ? 'справочная' : '';
+    return Object.assign({}, it, { tare, density, densitySource });
   });
 }
 
 function demoInventory() {
   return demoInventoryItems([
-    // Калибровка: полная 1058, пустая 402, 700 мл → ρ 0,937 (как в проверке).
-    { category: 'Алкоголь', kind: 'Вино', name: 'Вино Розовое Прованс', unit: 'мл', volume: 750, tare: 380, tareFull: 0, bottleL: 0.75, noVolume: false },
-    { category: 'Алкоголь', kind: 'Вино', name: 'Просекко Брют', unit: 'мл', volume: 750, tare: 0, tareFull: 0, bottleL: 0.75, noVolume: false },
-    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Монки 47', unit: 'мл', volume: 700, tare: 402, tareFull: 1058, bottleL: 0.7, noVolume: false },
-    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Бифитер', unit: 'мл', volume: 700, tare: 0, tareFull: 0, bottleL: 0.7, noVolume: false },
-    // Ручная плотность 1,9 — вне обычного диапазона 0,8–1,4: проверка предупреждения.
-    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Ром Гавана Клуб 7', unit: 'мл', volume: 1000, tare: 420, tareFull: 1200, densityManual: 1.9, bottleL: 1, noVolume: false },
-    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Ёжевичный инфьюз ПФ', unit: 'мл', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: false },
-    { category: 'Безалкогольное', kind: 'Соки и воды', name: 'Тоник для коктелей', unit: 'мл', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: false },
-    { category: 'Безалкогольное', kind: 'Соки и воды', name: 'Сок Апельсиновый', unit: 'мл', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: false },
-    { category: 'Безалкогольное', kind: 'Молочное и сыр', name: 'Сливки 11%', unit: 'мл', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: true },
-    { category: 'Пиво и сидр', kind: 'Разливное', name: 'Шпатен Мюнхен св', unit: 'мл', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: true },
-    { category: 'Продукты', kind: 'Фрукты, ягоды, зелень', name: 'Лайм', unit: 'г', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: false },
-    { category: 'Продукты', kind: 'Заморозка', name: 'Лёд', unit: 'шт', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: false },
-    { category: 'Gift-shop', kind: 'CD', name: 'CD "Manifeste" Тигран Амасян', unit: 'шт', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: false },
-    { category: 'Gift-shop', kind: 'Книги', name: 'Книга "Джаз в Армении"', unit: 'шт', volume: 0, tare: 0, tareFull: 0, bottleL: 0, noVolume: false },
+    // Вес пустой тары есть, ручной плотности нет → справочная 0,99 (вино).
+    { category: 'Алкоголь', kind: 'Вино', name: 'Вино Розовое Прованс', unit: 'мл', volume: 750, tare: 380, bottleL: 0.75, noVolume: false },
+    { category: 'Алкоголь', kind: 'Вино', name: 'Просекко Брют', unit: 'мл', volume: 750, tare: 0, bottleL: 0.75, noVolume: false },
+    // Ручная плотность 0,937 из «Тары»: 1240 г − 402 г → 894 мл.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Монки 47', unit: 'мл', volume: 700, tare: 402, densityManual: 0.937, bottleL: 0.7, noVolume: false },
+    // Веса тары нет — «По весу» для позиции выключен.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Бифитер', unit: 'мл', volume: 700, tare: 0, bottleL: 0.7, noVolume: false },
+    // Ручная плотность 1,9 — вне обычного диапазона 0,8–1,4: предупреждение.
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Ром Гавана Клуб 7', unit: 'мл', volume: 1000, tare: 420, densityManual: 1.9, bottleL: 1, noVolume: false },
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Ёжевичный инфьюз ПФ', unit: 'мл', volume: 0, tare: 0, bottleL: 0, noVolume: false },
+    { category: 'Безалкогольное', kind: 'Соки и воды', name: 'Тоник для коктелей', unit: 'мл', volume: 0, tare: 0, bottleL: 0, noVolume: false },
+    { category: 'Безалкогольное', kind: 'Соки и воды', name: 'Сок Апельсиновый', unit: 'мл', volume: 0, tare: 0, bottleL: 0, noVolume: false },
+    { category: 'Безалкогольное', kind: 'Молочное и сыр', name: 'Сливки 11%', unit: 'мл', volume: 0, tare: 0, bottleL: 0, noVolume: true },
+    { category: 'Пиво и сидр', kind: 'Разливное', name: 'Шпатен Мюнхен св', unit: 'мл', volume: 0, tare: 0, bottleL: 0, noVolume: true },
+    { category: 'Продукты', kind: 'Фрукты, ягоды, зелень', name: 'Лайм', unit: 'г', volume: 0, tare: 0, bottleL: 0, noVolume: false },
+    { category: 'Продукты', kind: 'Заморозка', name: 'Лёд', unit: 'шт', volume: 0, tare: 0, bottleL: 0, noVolume: false },
+    { category: 'Gift-shop', kind: 'CD', name: 'CD "Manifeste" Тигран Амасян', unit: 'шт', volume: 0, tare: 0, bottleL: 0, noVolume: false },
+    { category: 'Gift-shop', kind: 'Книги', name: 'Книга "Джаз в Армении"', unit: 'шт', volume: 0, tare: 0, bottleL: 0, noVolume: false },
   ]);
 }
 
@@ -372,7 +371,7 @@ function demoInventory() {
 function demoInventoryMany() {
   return demoInventoryItems(Array.from({ length: 60 }, (_, i) => ({
     category: 'Алкоголь', kind: 'Виски', name: 'Ром образец ' + String(i + 1).padStart(2, '0'),
-    unit: 'мл', volume: 700, tare: 0, tareFull: 0, bottleL: 0.7, noVolume: false,
+    unit: 'мл', volume: 700, tare: 0, bottleL: 0.7, noVolume: false,
   })));
 }
 

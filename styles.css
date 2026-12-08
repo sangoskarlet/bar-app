@@ -215,6 +215,29 @@ textarea { margin-top: 16px; resize: vertical; }
 .inv-found { margin: 2px 0 8px; }
 .inv-volume { margin-top: 2px; }
 .inv-volume-hint { margin: 6px 0 0; font-size: 12.5px; line-height: 1.35; }
+/* Способы подсчёта: Бутылками / В мл / По весу */
+.inv-modes { margin: 0 0 4px; }
+.inv-open-modes { margin-top: 10px; }
+/* Ввод по весу: подсказка, предупреждение и ошибка */
+.inv-weight-info { margin: 8px 0 0; font-size: 12.5px; line-height: 1.35; }
+.inv-weight-info.warn { color: #d9a441; }
+.inv-weight-info.bad { color: var(--bad); }
+.inv-weight-hint { margin: 10px 0 8px; }
+/* Калибровка тары */
+.tare-pairs { display: flex; flex-direction: column; gap: 10px; }
+.tare-pair { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 4px 12px 12px; }
+.tare-pair-head { display: flex; align-items: center; justify-content: space-between; }
+.tare-pair-head .label { margin: 10px 0 6px; }
+.tare-pair-head .x { min-height: 36px; }
+.tare-pair-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.tare-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.tare-field span { color: var(--muted); font-size: 13px; }
+.tare-field input { width: 100%; min-width: 0; }
+.inv-tare-result { margin: 18px 0 0; font-size: 17px; font-weight: 600; line-height: 1.3; }
+.inv-tare-result.manual { color: var(--accent); }
+.inv-tare-result.calc { color: var(--ok); }
+.inv-tare-result.ref { color: var(--muted); font-weight: 400; }
+.inv-tare-detail { margin: 6px 0 0; font-size: 12.5px; line-height: 1.35; }
 
 /* Акты переработки */
 .act-line { display: grid; grid-template-columns: 1fr 96px 30px; gap: 8px; align-items: center; }

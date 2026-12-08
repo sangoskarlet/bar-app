@@ -537,7 +537,9 @@ function tareMap_(ss) {
     const manual = numComma_(r[3]);
     const full = num_(r[5]);          // F «вес_полной_г»
     const volume = Math.max(0, Math.round(numComma_(r[1]))); // B «объём_мл», 0 — любой
-    if (!(empty > 0) && !(manual > 0) && !(full > 0)) return;
+    // Без веса пустой тары строка для режима веса бесполезна и не должна
+    // занимать пару (позиция, объём): иначе пустая строка скрыла бы годную.
+    if (!(empty > 0)) return;
     const key = tareKey_(name);
     let a = out.get(key);
     if (!a) {

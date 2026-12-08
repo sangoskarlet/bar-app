@@ -132,7 +132,9 @@ const sandbox = {
     newDataValidation: () => {
       const obj = {
         requireCheckbox() { return obj; },
+        requireNumberBetween() { return obj; },
         setAllowInvalid() { return obj; },
+        setHelpText() { return obj; },
         build() { return {}; },
       };
       return obj;
@@ -151,7 +153,9 @@ const INV_HEADERS = ['Категория', 'Вид', 'Позиция', 'Ед. у
 const COUNT_HEADERS = ['Дата', 'Инвентаризация', 'Сотрудник', 'Место', 'Категория', 'Вид', 'Позиция', 'Полных',
   'Открытая, мл', 'Открытая, вес г', 'Итого', 'Ед.', 'Актуально', 'Комментарий', 'Получено', 'ID записи'];
 
-const TARE_HEADERS = ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен'];
+const TARE_HEADERS = ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен', 'вес_полной_г'];
+// Схема, которую владелец видел до этой доработки: F ещё нет.
+const TARE_HEADERS_5 = ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен'];
 const TARE_OLD_HEADERS = ['позиция', 'объём_мл', 'вес_полной_г', 'вес_пустой_г',
   'плотность_расчётная', 'плотность_вручную', 'активен', 'ID записи'];
 
@@ -393,7 +397,7 @@ test('вес пустой 402 г и ручная ρ 0,937: 1240 г → 894 мл;
   assert.equal(row[20], 894, 'U «объём по весу, мл»');
 });
 
-test('несколько активных строк: вес и плотность усредняются; «нет» — не участвует', () => {
+test('дубли пары (позиция, объём): берём первую подходящую, «нет» не участвует', () => {
   state.ss = makeSs({
     tareRows: [
       ['Джин Монки 47', 700, 402, 0.94, true],
@@ -402,9 +406,146 @@ test('несколько активных строк: вес и плотност
     ],
   });
   const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
-  assert.equal(gin.tare, 403, 'средний вес пустой');
-  assert.equal(gin.density, 0.945, 'средняя ручная плотность');
+  assert.equal(gin.tare, 402, 'первая активная строка, не среднее');
+  assert.equal(gin.density, 0.94, 'плотность первой строки');
   assert.equal(gin.densitySource, 'ручная');
+  assert(state.log.some(line => String(line).includes('дубли пары')), 'дубль записан в лог');
+});
+
+test('тара выбирается по объёму: 0,5 / 0,7 / 1,0 — своя тара и своя ρ', () => {
+  // Пустая тара 380/430/520; полная подобрана так, чтобы ρ была разной.
+  state.ss = makeSs({
+    tareRows: [
+      ['Джин Монки 47', 500, 380, '', true, 850],   // (850 − 380) / 500 = 0,94
+      ['Джин Монки 47', 700, 430, '', true, 1088],  // (1088 − 430) / 700 = 0,94
+      ['Джин Монки 47', 1000, 520, '', true, 1470], // (1470 − 520) / 1000 = 0,95
+    ],
+  });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  // Объём из Описи — 0,7 л, значит по умолчанию тара 430.
+  assert.equal(gin.tare, 430);
+  assert.equal(gin.density, 0.94);
+  const vols = gin.tareVariants.map(v => v.volumeMl);
+  const tares = gin.tareVariants.map(v => v.tare);
+  const rhos = gin.tareVariants.map(v => v.density);
+  assert.equal(vols.length, 3);
+  assert.deepEqual([vols[0], vols[1], vols[2]], [500, 700, 1000]);
+  assert.deepEqual([tares[0], tares[1], tares[2]], [380, 430, 520]);
+  assert.deepEqual([rhos[0], rhos[1], rhos[2]], [0.94, 0.94, 0.95]);
+
+  // Переключили объём на 0,5 л: тара 380, ρ 0,94, вес 800 г → 447 мл.
+  let r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 800, volumeL: 0.5 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 447, '(800 − 380) / 0,94 = 446,8 → 447');
+  assert.equal(lastCount()[16], 0.5, 'Q «Объём бутылки, л»');
+  assert.equal(lastCount()[19], 380, 'T «Вес тары, г»');
+  assert.equal(lastCount()[17], 0.94, 'R «Плотность»');
+
+  // Переключили на 1,0 л: тара 520, ρ 0,95, вес 1200 г → 716 мл.
+  r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1200, volumeL: 1 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 716, '(1200 − 520) / 0,95 = 715,8 → 716');
+  assert.equal(lastCount()[19], 520, 'T «Вес тары, г» для 1 л');
+  assert.equal(lastCount()[17], 0.95, 'R «Плотность» для 1 л');
+});
+
+test('通用-строка (пустой объём): вес по умолчанию, если точного объёма нет', () => {
+  state.ss = makeSs({
+    tareRows: [
+      ['Джин Монки 47', 500, 380, '', true, 850], // точная строка для 0,5 л
+      ['Джин Монки 47', '', 402, '', true, ''],   //通用-строка: тара 402, ρ справочная
+    ],
+  });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  const vols = gin.tareVariants.map(v => v.volumeMl);
+  assert.equal(vols.length, 2);
+  assert.equal(vols[0], 500);
+  assert.equal(vols[1], 0, '通用-строка идёт последней');
+  assert.equal(gin.tare, 402, 'для объёма 0,7 л точной строки нет —通用 402');
+  assert.equal(gin.density, 0.94, '通用-строка без F → справочная 0,94');
+
+  // Выбрали 0,5 л — работает точная строка 380, а не通用 402.
+  let r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 800, volumeL: 0.5 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(lastCount()[19], 380, 'точная строка 0,5 л');
+  // Выбрали 1,0 л — точной нет, откат к通用 402.
+  r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1240, volumeL: 1 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(lastCount()[19], 402, '通用-строка для 1,0 л');
+  assert.equal(r.total, 891, '(1240 − 402) / 0,94 = 891,49 → 891');
+});
+
+test('партии: 0,7×1 + 0,5×1 = 1200 мл; разбивка в «Подсчёт»!V', () => {
+  state.ss = makeSs();
+  const r = save(baseRec({
+    item: 'Джин Монки 47', full: 0, openMl: null, weight: null, volumeL: null,
+    parties: [{ volumeL: 0.7, full: 1 }, { volumeL: 0.5, full: 1 }],
+  }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 1200, '700 + 500 = 1200');
+  const row = lastCount();
+  assert.equal(row[10], 1200, 'K «Итого»');
+  assert.equal(row[7], 2, 'H «Полных» — сумма партий');
+  assert.equal(row[21], '0.7×1; 0.5×1', 'V «Партии»');
+  assert.equal(state.ss.getSheetByName('Подсчёт').get(1, 22), 'Партии', 'шапка V создана');
+  assert.equal(row[16], '', 'Q пуст: объёмы разные');
+  assert.equal(row[15].startsWith('id-'), true, 'ID по-прежнему в P');
+});
+
+test('партии по весу: у 0,7 и 0,5 своя тара и плотность, V — измеренные мл', () => {
+  state.ss = makeSs({
+    tareRows: [
+      ['Джин Монки 47', 700, 402, '', true, 1058], // ρ 0,937
+      ['Джин Монки 47', 500, 380, '', true, 850],  // ρ 0,94
+    ],
+  });
+  const r = save(baseRec({
+    item: 'Джин Монки 47', full: 0, openMl: null, weight: null, volumeL: null,
+    parties: [{ volumeL: 0.7, weight: 1240 }, { volumeL: 0.5, weight: 800 }],
+  }));
+  assert.equal(r.status, 'saved');
+  // (1240−402)/0,937 = 894; (800−380)/0,94 = 447; итого 1341.
+  assert.equal(r.total, 1341);
+  const row = lastCount();
+  assert.equal(row[10], 1341, 'K «Итого»');
+  assert.equal(row[21], '0.7×894мл; 0.5×447мл', 'V «Партии»');
+  assert.equal(row[18], '', 'S пуст: источники у партий разные');
+});
+
+test('одна партия по весу сохраняет прежние R–U и пишет V', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 402, '', true, 1058]] });
+  const r = save(baseRec({
+    item: 'Джин Монки 47', full: 0, openMl: null, weight: null, volumeL: null,
+    parties: [{ volumeL: 0.7, weight: 1240 }],
+  }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 894);
+  const row = lastCount();
+  assert.equal(row[16], 0.7, 'Q «Объём бутылки, л»');
+  assert.equal(row[17], 0.937, 'R «Плотность»');
+  assert.equal(row[18], 'расчётная', 'S «Источник»');
+  assert.equal(row[19], 402, 'T «Вес тары»');
+  assert.equal(row[20], 894, 'U «Объём по весу»');
+  assert.equal(row[21], '0.7×894мл', 'V «Партии»');
+});
+
+test('нет данных для объёма: вес выключен, подсказка про 0,7 л', () => {
+  state.ss = makeSs({
+    tareRows: [['Джин Монки 47', 500, 380, '', true, 850]], // только 0,5 л, без通用
+  });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.tare, 0, 'для объёма из Описи (0,7) строки нет');
+  assert.match(gin.tareWarn, /нет данных о таре для 0,7 л/);
+  assert.match(gin.tareWarn, /добавьте строку в лист/);
+  // Вес без выбора объёма: сервер отказывает с понятной причиной.
+  let r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 800 }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /нет данных о таре для 0,7 л/);
+  assert.equal(countRows().length, 0, 'строка не записана');
+  // С выбранным 0,5 л — работает.
+  r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 800, volumeL: 0.5 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(lastCount()[19], 380);
 });
 
 test('без ручной плотности — справочная по категории', () => {
@@ -444,7 +585,7 @@ test('нет веса тары — плотность может быть, но 
   assert.equal(gin.density, 0.94, 'справочная известна');
   const r = save(baseRec({ item: 'Джин Тест', full: 0, openMl: null, weight: 1240 }));
   assert.equal(r.status, 'error');
-  assert.match(r.error, /Вес тары не задан/);
+  assert.match(r.error, /нет данных о таре для 0,7 л/);
 });
 
 test('нет ни веса, ни категории — плотность 0', () => {
@@ -487,6 +628,120 @@ test('пустые строки «Тары» не ломают чтение', ()
   const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
   assert.equal(gin.tare, 402);
   assert.equal(gin.densitySource, 'ручная');
+});
+
+// =====================================================================
+//  3б. Расчётная плотность по двум весам: (F − C) / (B / 1000)
+// =====================================================================
+test('расчётная плотность: B=700, C=402, F=1058 → 0,937; 1240 г → 894 мл', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 402, '', true, 1058]] });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.density, 0.937, '(1058 − 402) / 0,7 = 937,14 г/л → 0,937 г/мл');
+  assert.equal(gin.densitySource, 'расчётная');
+  assert.equal(gin.densityFullG, 1058, 'вес полной для подписи');
+  assert.equal(gin.densityEmptyG, 402, 'вес пустой для подписи');
+  assert.equal(gin.densityVolumeMl, 700, 'объём для подписи');
+  const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1240, volumeL: null }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 894, '(1240 − 402) / 0,937 = 894,3 → 894 мл');
+  assert.equal(r.density, 0.937);
+  assert.equal(r.densitySource, 'расчётная');
+  assert.equal(lastCount()[17], 0.937, 'R «плотность»');
+  assert.equal(lastCount()[18], 'расчётная', 'S «источник плотности»');
+  assert.equal(lastCount()[20], 894, 'U «объём по весу, мл»');
+});
+
+test('ручная D перекрывает расчётную, даже если веса дают другое', () => {
+  // Веса дали бы 0,937, но владелец вписал 0,95 — его значение главнее.
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 402, 0.95, true, 1058]] });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.density, 0.95);
+  assert.equal(gin.densitySource, 'ручная');
+  assert.equal(gin.densityFullG, 0, 'подпись «расчётная» не нужна');
+  assert.equal(gin.densityWarn, '');
+});
+
+test('F пуста, C есть → справочная по категории (две категории)', () => {
+  state.ss = makeSs({
+    tareRows: [
+      ['Джин Монки 47', 700, 402, '', true, ''],
+      ['Вино Розовое', 750, 380, '', true, ''],
+    ],
+  });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  const wine = itemsOf().find(it => it.name === 'Вино Розовое');
+  assert.equal(gin.densitySource, 'справочная');
+  assert.equal(gin.density, 0.94, 'джин → водочная группа');
+  assert.equal(wine.densitySource, 'справочная');
+  assert.equal(wine.density, 0.99, 'вино → 0,99');
+});
+
+test('F и C перепутаны (F < C): расчёт не применяется, предупреждение, без падения', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 402, '', true, 300]] });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.density, 0, 'отрицательную плотность не используем');
+  assert.equal(gin.densitySource, '');
+  assert.match(gin.densityWarn, /разумных пределов/);
+  assert.match(gin.densityWarn, /проверьте веса/);
+  // Справочную на место мусора не подставляем: иначе ошибка останется незаметной.
+  assert.notEqual(gin.density, 0.94);
+  // И пишем в «Лог», чтобы владелец видел причину, а не только пустое поле.
+  assert(state.log.some(line => String(line).includes('плотность вне разумных пределов')),
+    'в лог записано предупреждение о мусорных весах');
+  const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1240 }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /разумных пределов/);
+  assert.equal(countRows().length, 0, 'строка не записана');
+});
+
+test('плотность 3,4 (вес тары в граммах вместо кг) отсекается диапазоном', () => {
+  // (2800 − 402) / 0,7 = 3425,7 г/л = 3,426 г/мл — такую «плотность» не считаем.
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 402, '', true, 2800]] });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.density, 0);
+  assert.equal(gin.densitySource, '');
+  assert.match(gin.densityWarn, /0,70–1,60/);
+});
+
+test('F есть, а объёма B нет — расчёт невозможен, работает справочная', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', '', 402, '', true, 1058]] });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.density, 0.94);
+  assert.equal(gin.densitySource, 'справочная');
+  assert.equal(gin.densityWarn, '', 'пустой объём — не мусор, а «ещё не заполнено»');
+});
+
+test('границы 0,70 и 1,60 принимаются, 0,699 и 1,601 — нет', () => {
+  const mk = (full, volume) => {
+    state.ss = makeSs({ tareRows: [['Джин Монки 47', volume, 400, '', true, full]] });
+    return itemsOf().find(it => it.name === 'Джин Монки 47');
+  };
+  // (400 − 400)? Нужен точный расчёт: ρ = (F − 400) / (B/1000).
+  assert.equal(mk(890, 700).density, 0.7, '(890 − 400) / 0,7 = 0,700');
+  assert.equal(mk(890, 700).densitySource, 'расчётная');
+  assert.equal(mk(1520, 700).density, 1.6, '(1520 − 400) / 0,7 = 1,600');
+  assert.equal(mk(889, 700).density, 0, '0,698 — вне пределов');
+  assert.equal(mk(1521, 700).density, 0, '1,601 — вне пределов');
+});
+
+test('лист A–E мигрирует: F добавляется в конец, значения A–E не меняются', () => {
+  state.ss = new FakeSpreadsheet([
+    ['Лог', ['Время', 'Событие', 'Детали'], []],
+    ['Списки', ['Причины списания', 'Зоны уборки', 'Активная инвентаризация', 'Места инвентаризации',
+      'Места Gift-shop', 'Оформление приложения'], [['Бой', 'Бар', 'Октябрь', 'Склад', 'Кабинет', 'обычное']]],
+    ['Опись', INV_HEADERS, [['Алкоголь', 'Крепкий', 'Джин Монки 47', 'мл', 700, 0, 0, true]]],
+    ['Тара', TARE_HEADERS_5, [['Джин Монки 47', 700, 402, 0.95, true]]],
+  ]);
+  itemsOf(); // первое чтение config добавляет F
+  const tara = state.ss.getSheetByName('Тара');
+  assert.deepEqual(tara.cells[0].slice(0, 5), TARE_HEADERS_5, 'A–E не переставлены');
+  assert.equal(tara.get(1, 6), 'вес_полной_г');
+  assert.deepEqual(tara.cells[1].slice(0, 5), ['Джин Монки 47', 700, 402, 0.95, true], 'данные A–E на месте');
+  assert.equal(tara.get(2, 6), '', 'F у старой строки пустая, не выдумана');
+  // Повторное чтение не дублирует шапку и не меняет данные.
+  itemsOf();
+  assert.equal(tara.get(1, 6), 'вес_полной_г');
+  assert.equal(tara.get(2, 6), '');
 });
 
 //  4. setupInventoryVolume(): шапки, перенос объёма из E, идемпотентность
@@ -534,9 +789,9 @@ test('setupInventoryVolume: заполненный K не затирается, 
 
 
 // =====================================================================
-//  5. setupTare(): лист «Тара» (5 колонок) и шапки R–U «Подсчёта»
+//  5. setupTare(): лист «Тара» (6 колонок) и шапки R–U «Подсчёта»
 // =====================================================================
-test('setupTare: пустой лист старой схемы пересобирается под 5 колонок', () => {
+test('setupTare: пустой лист старой схемы пересобирается под A–F', () => {
   state.ss = new FakeSpreadsheet([
     ['Лог', ['Время', 'Событие', 'Детали'], []],
     ['Опись', INV_HEADERS, [['Алкоголь', 'Крепкий', 'Джин', 'мл', 700, 0, 0, true]]],
@@ -551,11 +806,13 @@ test('setupTare: пустой лист старой схемы пересоби�
   assert.equal(tara.get(1, 3), 'вес_пустой_г');
   assert.equal(tara.get(1, 4), 'плотность_вручную');
   assert.equal(tara.get(1, 5), 'активен');
-  assert.equal(tara.get(1, 6), '', 'лишних колонок нет');
+  assert.equal(tara.get(1, 6), 'вес_полной_г', 'новая колонка — в конец');
+  assert.equal(tara.get(1, 7), '', 'лишних колонок нет');
   assert.equal(cnt.get(1, 18), 'Плотность, г/мл');
   assert.equal(cnt.get(1, 19), 'Источник плотности');
   assert.equal(cnt.get(1, 20), 'Вес тары, г');
   assert.equal(cnt.get(1, 21), 'Объём по весу, мл');
+  assert.equal(cnt.get(1, 22), 'Партии');
   assert.match(msg, /Тара/);
   // Повторный запуск ничего не ломает и не дублирует.
   const again = sandbox.setupTare();
@@ -577,9 +834,9 @@ test('setupTare: пустые строки с FALSE в «активен» не �
   ]);
   sandbox.setupTare();
   const tara = state.ss.getSheetByName('Тара');
-  assert.equal(tara.get(1, 3), 'вес_пустой_г', 'шапка пересобрана под 5 колонок');
+  assert.equal(tara.get(1, 3), 'вес_пустой_г', 'шапка пересобрана под A–F');
   assert.equal(tara.get(1, 5), 'активен');
-  assert.equal(tara.get(1, 6), '');
+  assert.equal(tara.get(1, 6), 'вес_полной_г');
 });
 
 test('setupTare: лист с данными не пересобирается', () => {

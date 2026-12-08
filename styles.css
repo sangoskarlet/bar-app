@@ -224,6 +224,21 @@ textarea { margin-top: 16px; resize: vertical; }
 .inv-weight-info.warn { color: #d9a441; }
 .inv-weight-info.bad { color: var(--bad); }
 .inv-weight-hint { margin: 10px 0 8px; }
+.inv-add-party { margin-top: 10px; }
+.inv-parties { margin-top: 10px; }
+.inv-party-list { display: grid; gap: 6px; margin-top: 6px; }
+.inv-party {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px;
+  background: rgba(255,255,255,.03); font-size: 14px;
+}
+.inv-party-text { flex: 1; }
+.inv-party-del {
+  flex: 0 0 auto; width: 30px; height: 30px; padding: 0;
+  border: 1px solid var(--line); border-radius: 8px;
+  background: transparent; color: var(--muted); font-size: 15px; cursor: pointer;
+}
+.inv-parties-total { margin: 8px 0 0; font-weight: 600; }
 
 /* Акты переработки */
 .act-line { display: grid; grid-template-columns: 1fr 96px 30px; gap: 8px; align-items: center; }

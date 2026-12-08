@@ -442,8 +442,8 @@ async function main() {
       15000, 'подсчёт бифитера');
     await clickByText('.screen .inv-modes .chip', 'По весу');
     s = await readScreen();
-    assert(/Вес тары не задан/.test(norm(s.body)), 'без веса тары — подсказка: ' + norm(s.body).slice(0, 200));
-    assert(/заполните лист «Тара»/.test(norm(s.body)), 'подсказка про лист «Тара»: ' + norm(s.body).slice(0, 200));
+    assert(/нет данных о таре для 0,7 л/i.test(norm(s.body)), 'без веса тары — подсказка: ' + norm(s.body).slice(0, 200));
+    assert(/добавьте строку в лист «Тара»/i.test(norm(s.body)), 'подсказка про лист «Тара»: ' + norm(s.body).slice(0, 200));
     assert(await evaluate('document.querySelector(".screen .inv-weight").disabled'), 'поле веса неактивно');
     assert(!(await evaluate('[...document.querySelectorAll(".screen button")].some(b => /Калибров/.test(b.textContent))')),
       'кнопки калибровки нет');
@@ -458,7 +458,7 @@ async function main() {
       15000, 'подсчёт джина');
     await clickByText('.screen .inv-modes .chip', 'По весу');
     s = await readScreen();
-    assert(/Тара 402 г/.test(norm(s.weightInfo)), 'вес тары из листа: ' + norm(s.weightInfo));
+    assert(/тара 402 г \(0,7 л\)/i.test(norm(s.weightInfo)), 'вес тары и объём из листа: ' + norm(s.weightInfo));
     assert(/0,937/.test(norm(s.weightInfo)) && /ручная/.test(norm(s.weightInfo)),
       'ручная плотность из листа: ' + norm(s.weightInfo));
     assert(!(await evaluate('document.querySelector(".screen .inv-weight").disabled')), 'поле веса активно');

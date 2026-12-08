@@ -299,14 +299,30 @@ function actTemplates_(ss) {
  *
  *  Лист «Тара» заполняет владелец в Google Таблице; приложение его только
  *  читает (и создаёт пустой с шапкой при первом чтении):
- *    позиция | объём_мл | вес_пустой_г | плотность_вручную | активен
+ *    позиция | объём_мл | вес_пустой_г | плотность_вручную | активен | вес_полной_г
  *
- *  Для режима веса обязателен только вес пустой бутылки. Плотность — это
- *  `плотность_вручную`, а если пусто — справочная по категории (DENSITY_REF).
- *  Нет веса тары — режим веса для позиции выключен; ничего не угадываем.
+ *  Плотность берётся по порядку:
+ *    1) `плотность_вручную` (D), если заполнена — владелец главнее;
+ *    2) расчётная: (вес_полной_г − вес_пустой_г) / объём_мл,
+ *       если заполнены B, C и F. Объём в мл, поэтому сразу г/мл:
+ *       (1058 − 402) / 700 = 0,937 (а не 937 — это были бы граммы на литр);
+ *    3) справочная по категории (DENSITY_REF);
+ *    4) иначе данных нет — режим веса для позиции выключен.
+ *
+ *  Расчётную плотность проверяем диапазоном 0,70–1,60 г/мл. Вне его данные
+ *  считаем мусором (перепутаны колонки, вес тары в кг): не применяем, пишем
+ *  предупреждение в лог и ведём себя как «плотности нет». Справочную на место
+ *  мусорной не подставляем — иначе ошибка владельца останется незаметной.
+ *
+ *  Для режима веса обязателен вес пустой бутылки. Нет веса тары — режим веса
+ *  выключен; ничего не угадываем.
  * ===================================================================== */
 
-const TARE_HEADERS = ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен'];
+const TARE_HEADERS = ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен', 'вес_полной_г'];
+
+/** Разумные пределы расчётной плотности, г/мл. Вне них — не считаем. */
+const DENSITY_CALC_MIN = 0.70;
+const DENSITY_CALC_MAX = 1.60;
 
 /**
  * Справочная плотность по категории, г/мл. Порядок важен: «вино креплёное»
@@ -372,58 +388,343 @@ function ensureTareSheet_(ss) {
     sh.setColumnWidth(3, 140);
     sh.setColumnWidth(4, 170);
     sh.setColumnWidth(5, 100);
+    styleTareFullColumn_(sh);
+  } else if (!oldSchema) {
+    // Лист уже заполнен по схеме A–E: новые колонки добавляем только в конец,
+    // значения A–E не трогаем. Повторный вызов ничего не делает.
+    ensureTareFullColumn_(sh);
   }
+  if (!oldSchema) ensureTareDuplicatesRule_(sh);
   return sh;
 }
 
 /**
- * Активные строки «Тары», сведённые по позиции: вес пустой и ручная плотность.
- * Несколько активных строк на позицию — усредняем: владелец может вести
- * несколько бутылок одной позиции.
+ * Колонка F «вес_полной_г» на уже существующем листе.
+ *
+ * Владелец видел лист из пяти колонок; при первом чтении после обновления
+ * дописываем шестую. Формат, проверка 30–3000 и подсветка пустых — как у B/C.
+ * Существующее условное форматирование не заменяем: правила читаем и
+ * добавляем своё, только если для F его ещё нет.
+ */
+function ensureTareFullColumn_(sh) {
+  const col = TARE_HEADERS.length;
+  const head = str_(sh.getRange(1, col).getValue());
+  if (head && head !== TARE_HEADERS[col - 1]) {
+    log_('Тара', 'колонка F занята «' + head + '» — «вес_полной_г» не добавлена');
+    return;
+  }
+  if (!head) {
+    sh.getRange(1, col).setValue(TARE_HEADERS[col - 1]).setFontWeight('bold');
+    log_('Тара', 'добавлена колонка F «' + TARE_HEADERS[col - 1] + '»');
+    // Формат и проверку ставим только при добавлении колонки, а не на каждом
+    // чтении config: иначе каждый запуск приложения переписывал бы 1000 ячеек.
+    styleTareFullColumn_(sh);
+  }
+}
+
+/** Числовой формат, проверка ввода и подсветка пустой F (2-я строка и ниже). */
+function styleTareFullColumn_(sh) {
+  const col = TARE_HEADERS.length;
+  if (str_(sh.getRange(1, col).getValue()) !== TARE_HEADERS[col - 1]) return;
+  const rows = Math.max(sh.getMaxRows() - 1, 1);
+  try { sh.setColumnWidth(col, 150); } catch (e) { /* ширина — не критично */ }
+  const range = sh.getRange(2, col, rows, 1);
+  try { range.setNumberFormat('0.###'); } catch (e) { /* формат — не критично */ }
+  try {
+    range.setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireNumberBetween(30, 3000)
+      .setAllowInvalid(false)
+      .setHelpText('вес закрытой бутылки, г')
+      .build());
+  } catch (e) {
+    log_('Тара', 'проверка для F не поставлена: ' + e);
+  }
+  // Пустая F подсвечивается так же, как пустые B и C. Своё правило добавляем,
+  // не удаляя существующие: если для F правило уже есть — ничего не меняем.
+  try {
+    if (typeof sh.getConditionalFormatRules !== 'function' ||
+        typeof SpreadsheetApp.newConditionalFormatRule !== 'function') return;
+    const rules = sh.getConditionalFormatRules();
+    const hasF = rules.some(function (r) {
+      try {
+        return r.getRanges().some(function (rg) {
+          return rg.getSheet().getName() === sh.getName() && rg.getColumn() === col;
+        });
+      } catch (e) { return false; }
+    });
+    if (hasF) return;
+    rules.push(SpreadsheetApp.newConditionalFormatRule()
+      .whenCellEmpty()
+      .setBackground('#fff2cc')
+      .setRanges([sh.getRange(2, col, rows, 1)])
+      .build());
+    sh.setConditionalFormatRules(rules);
+  } catch (e) {
+    log_('Тара', 'подсветка F не поставлена: ' + e);
+  }
+}
+
+/**
+ * Подсветка дублей пары (позиция, объём) во всём листе.
+ *
+ * Уникальность НЕ блокируем: владелец может ошибиться при заполнении, и
+ * жёсткая проверка не даст сохранить строку. Вместо этого красим A:B
+ * красным, если такая же пара встречается ниже/выше. В приложении берётся
+ * первая подходящая строка (см. tareMap_).
+ *
+ * Правило ставим один раз (флаг в свойствах скрипта): чтение всех правил на
+ * каждом config было бы лишней работой. Уже существующие правила не удаляем.
+ */
+function ensureTareDuplicatesRule_(sh) {
+  if (typeof sh.getConditionalFormatRules !== 'function' ||
+      typeof SpreadsheetApp.newConditionalFormatRule !== 'function') return;
+  try {
+    const props = PropertiesService.getScriptProperties();
+    if (props.getProperty('TARE_DUP_RULE') === 'v1') return;
+    const rules = sh.getConditionalFormatRules();
+    const marker = 'COUNTIFS($A$2:$A$1000,$A2';
+    let has = false;
+    rules.forEach(function (r) {
+      try {
+        const c = r.getBooleanCondition();
+        const vals = c && c.getCriteriaValues ? c.getCriteriaValues() : [];
+        if (vals && vals.length && String(vals[0]).indexOf(marker) >= 0) has = true;
+      } catch (e) { /* не наше правило */ }
+    });
+    if (!has) {
+      // Пустой B —通用-строка: дубль тоже считаем по пустому объёму.
+      const formula = '=OR(AND($B2<>"",COUNTIFS($A$2:$A$1000,$A2,$B$2:$B$1000,$B2)>1),' +
+        'AND($B2="",COUNTIFS($A$2:$A$1000,$A2,$B$2:$B$1000,"")>1))';
+      const rule = SpreadsheetApp.newConditionalFormatRule()
+        .whenFormulaSatisfied(formula)
+        .setBackground('#f4cccc')
+        .setRanges([sh.getRange('A2:B1000')])
+        .build();
+      rules.unshift(rule); // выше жёлтой подсветки, чтобы дубль было видно
+      sh.setConditionalFormatRules(rules);
+      log_('Тара', 'включена подсветка дублей пары (позиция, объём)');
+    }
+    props.setProperty('TARE_DUP_RULE', 'v1');
+  } catch (e) {
+    log_('Тара', 'подсветка дублей не поставлена: ' + e);
+  }
+}
+
+/**
+ * Активные строки «Тары», сведённые по позиции и объёму.
+ *
+ * Ключ строки — пара (позиция, объём_мл). Пустой объём (0) —通用-строка
+ * «любой объём»: она используется, если для выбранного объёма отдельной
+ * строки нет. Несколько строк на позицию — норма: 0,5 л / 380 г, 0,7 л /
+ * 430 г, 1,0 л / 520 г.
+ *
+ * Дубли пары (позиция, объём) не блокируем: владелец может ошибиться. В
+ * приложении берём первую подходящую строку (первую активную с весом пустой),
+ * остальные дубли подсвечиваются в листе и пишутся в «Лог».
  */
 function tareMap_(ss) {
   let sheet;
   try { sheet = ensureTareSheet_(ss); } catch (e) { return new Map(); }
   if (!sheet) return new Map();
-  const acc = new Map();
+  const out = new Map();
+  const bad = [];
+  const dup = [];
   rows_(ss, SHEETS.tare).forEach(r => {
     const name = str_(r[0]);
     if (!name) return;
     if (!tareActive_(r[4])) return;
     const empty = num_(r[2]);
     const manual = numComma_(r[3]);
-    if (!(empty > 0) && !(manual > 0)) return;
+    const full = num_(r[5]);          // F «вес_полной_г»
+    const volume = Math.max(0, Math.round(numComma_(r[1]))); // B «объём_мл», 0 — любой
+    // Без веса пустой тары строка для режима веса бесполезна и не должна
+    // занимать пару (позиция, объём): иначе пустая строка скрыла бы годную.
+    if (!(empty > 0)) return;
     const key = tareKey_(name);
-    const a = acc.get(key) || { name, empty: [], manual: [] };
-    if (empty > 0) a.empty.push(empty);
-    if (manual > 0) a.manual.push(manual);
-    acc.set(key, a);
+    let a = out.get(key);
+    if (!a) {
+      a = { name: name, variants: [] };
+      out.set(key, a);
+    }
+    // Первая подходящая строка на пару (позиция, объём) — её и берём.
+    if (a.variants.some(v => v.volumeMl === volume)) {
+      dup.push(name + ' / ' + tareVolumeText_(volume));
+      return;
+    }
+    const v = tareVariant_(volume, empty, full, manual);
+    a.variants.push(v);
+    if (v.bad) bad.push(name + ' / ' + tareVolumeText_(volume));
   });
-  const out = new Map();
-  acc.forEach((a, key) => {
-    const avg = arr => (arr.length ? arr.reduce((s, v) => s + v, 0) / arr.length : 0);
-    out.set(key, {
-      name: a.name,
-      emptyG: Math.round(avg(a.empty) * 10) / 10,
-      manual: a.manual.length ? Math.round(avg(a.manual) * 1000) / 1000 : 0,
-    });
-  });
+  // Точные объёмы по возрастанию,通用-строка — последней: её берут, только
+  // если точной строки нет.
+  out.forEach(a => a.variants.sort((x, y) => (x.volumeMl || 1e9) - (y.volumeMl || 1e9)));
+  if (bad.length) logTareBadDensity_(bad);
+  if (dup.length) logTareDuplicates_(dup);
   return out;
 }
 
+/** «700» → «0,7 л»; «0» → «любой объём» — для подписей и лога. */
+function tareVolumeText_(ml) {
+  const v = Number(ml);
+  if (!(v > 0)) return 'любой объём';
+  return String(Math.round((v / 1000) * 1000) / 1000).replace('.', ',') + ' л';
+}
+
+/** Одна строка «Тары» → вариант тары. Плотность ещё не решена: нужен item. */
+function tareVariant_(volume, empty, full, manual) {
+  const v = {
+    volumeMl: volume || 0,
+    emptyG: Math.round(empty * 10) / 10,
+    fullG: Math.round(full * 10) / 10,
+    manual: manual > 0 ? Math.round(manual * 1000) / 1000 : 0,
+    calcDensity: 0,
+    calcFullG: 0,
+    calcEmptyG: 0,
+    calcVolumeMl: 0,
+    bad: 0,
+  };
+  // Расчётная плотность: (полная − пустая) / объём, где объём в мл, — это
+  // сразу г/мл: (1058 − 402) / 700 = 0,937. Нужны все три числа. Для
+  // «любого объёма» (B пуст) расчёт невозможен — остаётся ручная/справочная.
+  if (empty > 0 && full > 0 && volume > 0) {
+    const d = (full - empty) / volume;
+    if (d >= DENSITY_CALC_MIN && d <= DENSITY_CALC_MAX) {
+      v.calcDensity = Math.round(d * 1000) / 1000;
+      v.calcFullG = Math.round(full * 10) / 10;
+      v.calcEmptyG = Math.round(empty * 10) / 10;
+      v.calcVolumeMl = volume;
+    } else {
+      v.bad = 1;
+    }
+  }
+  return v;
+}
+
 /**
- * Что применить к позиции: вес пустой тары, плотность и её источник.
- * Порядок: ручная плотность из «Тары» → справочная по категории.
+ * Решает плотность одного варианта: ручная D → расчётная → справочная.
+ * Мусорная расчётная не заменяется справочной: иначе перепутанные колонки
+ * останутся незамеченными.
  */
-function tareFor_(item, map) {
-  const t = map ? map.get(tareKey_(item.name)) : null;
-  const emptyG = t ? t.emptyG : 0;
-  const manual = t ? t.manual : 0;
+function tareVariantResolve_(v, item) {
+  const base = {
+    volumeMl: v.volumeMl,
+    tare: v.emptyG,
+    density: 0,
+    densitySource: '',
+    densityFullG: 0,
+    densityEmptyG: 0,
+    densityVolumeMl: 0,
+    densityWarn: '',
+  };
+  if (v.manual > 0) return Object.assign(base, { density: v.manual, densitySource: 'ручная' });
+  if (v.calcDensity > 0) {
+    return Object.assign(base, {
+      density: v.calcDensity,
+      densitySource: 'расчётная',
+      densityFullG: v.calcFullG,
+      densityEmptyG: v.calcEmptyG,
+      densityVolumeMl: v.calcVolumeMl,
+    });
+  }
+  if (v.bad > 0) {
+    return Object.assign(base, {
+      densityWarn: 'плотность вне разумных пределов 0,70–1,60 г/мл — проверьте веса в листе «' +
+        SHEETS.tare + '»: не перепутаны ли объём, вес полной и вес пустой',
+    });
+  }
   const ref = refDensity_(item);
-  let density = 0, source = '';
-  if (manual > 0) { density = manual; source = 'ручная'; }
-  else if (ref > 0) { density = ref; source = 'справочная'; }
-  return { emptyG, manual, ref, density, source };
+  if (ref > 0) return Object.assign(base, { density: ref, densitySource: 'справочная' });
+  return base;
+}
+
+/** Все варианты тары позиции с уже решённой плотностью (для config). */
+function tareVariantsFor_(item, map) {
+  const t = map ? map.get(tareKey_(item.name)) : null;
+  if (!t) return [];
+  return t.variants.map(v => tareVariantResolve_(v, item));
+}
+
+/**
+ * Выбор варианта: точный объём →通用-строка → нет данных.
+ * «Подходящая» — строка с весом пустой тары: без него режим веса не работает.
+ * Если строк несколько (дубль), берём первую.
+ */
+function tareVariantFor_(variants, volumeMl) {
+  const ml = Math.max(0, Math.round(Number(volumeMl) || 0));
+  if (ml > 0) {
+    const exact = variants.find(v => v.volumeMl === ml && v.tare > 0);
+    if (exact) return exact;
+  }
+  return variants.find(v => !(v.volumeMl > 0) && v.tare > 0) || null;
+}
+
+/** Текст, когда для выбранного объёма нет строки в «Таре». */
+function missingTareWarn_(item, volumeMl) {
+  const ml = Math.max(0, Math.round(Number(volumeMl) || 0));
+  if (ml > 0) {
+    return 'нет данных о таре для ' + tareVolumeText_(ml) + ' — добавьте строку в лист «' +
+      SHEETS.tare + '»';
+  }
+  return 'вес тары не задан — заполните лист «' + SHEETS.tare + '»: позиция и вес_пустой_г';
+}
+
+/**
+ * Пишет в «Лог» одну строку про мусорные веса. Повторные чтения config в тот
+ * же день ту же строку не дублируют: ключ живёт в кэше 6 часов.
+ */
+function logTareBadDensity_(names) {
+  const list = names.slice(0, 10).join(', ') + (names.length > 10 ? ' и ещё ' + (names.length - 10) : '');
+  const key = 'tare-bad-density-' + names.length + '-' + names.join(',').slice(0, 180);
+  try {
+    const cache = CacheService.getScriptCache();
+    if (cache.get(key)) return;
+    cache.put(key, '1', 21600);
+  } catch (e) { /* кэш недоступен — просто напишем в лог */ }
+  log_('Тара', 'плотность вне разумных пределов 0,70–1,60 — проверьте веса (объём, вес полной, вес пустой): ' + list);
+}
+
+/** Пишет в «Лог» про дубли пары (позиция, объём); первую строку берём. */
+function logTareDuplicates_(pairs) {
+  const list = pairs.slice(0, 10).join(', ') + (pairs.length > 10 ? ' и ещё ' + (pairs.length - 10) : '');
+  const key = 'tare-dup-' + pairs.length + '-' + pairs.join(',').slice(0, 180);
+  try {
+    const cache = CacheService.getScriptCache();
+    if (cache.get(key)) return;
+    cache.put(key, '1', 21600);
+  } catch (e) { /* кэш недоступен — просто напишем в лог */ }
+  log_('Тара', 'дубли пары (позиция, объём) — в приложении взята первая подходящая строка: ' + list);
+}
+
+/**
+ * Что применить к позиции: выбранный вариант тары, плотность и её источник.
+ * volumeMl — выбранный объём (0 — «любой»). Порядок выбора: точный объём →
+ *通用-строка → нет данных.
+ */
+function tareFor_(item, map, volumeMl) {
+  const variants = tareVariantsFor_(item, map);
+  const v = tareVariantFor_(variants, volumeMl);
+  if (!v) {
+    // Строки тары нет (или нет для этого объёма): режим веса выключен, но
+    // справочную плотность по категории всё равно отдаём — она не включает
+    // вес без веса пустой тары.
+    const ref = refDensity_(item);
+    return {
+      emptyG: 0, density: ref, source: ref > 0 ? 'справочная' : '',
+      fullG: 0, emptyCalcG: 0, volumeMl: 0,
+      warn: '', tareWarn: missingTareWarn_(item, volumeMl), variants: variants,
+    };
+  }
+  return {
+    emptyG: v.tare,
+    density: v.density,
+    source: v.densitySource,
+    fullG: v.densityFullG,
+    emptyCalcG: v.densityEmptyG,
+    volumeMl: v.densityVolumeMl,
+    warn: v.densityWarn,
+    tareWarn: '',
+    variants: variants,
+  };
 }
 
 /**
@@ -462,12 +763,22 @@ function inventoryItems_(ss) {
         bottleL: Math.round(bottleL * 1000) / 1000,
         noVolume: r[11] === true,
       };
-      // Вес пустой тары и плотность — из листа «Тара» (его ведёт владелец).
-      const t = tareFor_(item, tare);
+      // Варианты тары по объёмам: 0,5 / 0,7 / 1,0 могут иметь свой вес.
+      // Плотность считает сервер; клиент выбирает вариант по объёму и
+      // показывает источник. Для совместимости tare/density — вариант
+      // объёма из Описи (или通用-строка).
+      const defaultMl = item.bottleL > 0 ? Math.round(item.bottleL * 1000) : 0;
+      const t = tareFor_(item, tare, defaultMl);
       return Object.assign(item, {
-        tare: t.emptyG,          // вес пустой тары, г (0 — режим веса выключен)
-        density: t.density,      // итоговая плотность (0 — неизвестна)
-        densitySource: t.source, // 'ручная' | 'справочная' | ''
+        tare: t.emptyG,              // выбранная тара, г
+        density: t.density,          // итоговая плотность
+        densitySource: t.source,     // 'ручная' | 'расчётная' | 'справочная'
+        densityFullG: t.fullG,
+        densityEmptyG: t.emptyCalcG,
+        densityVolumeMl: t.volumeMl,
+        densityWarn: t.warn,
+        tareWarn: t.tareWarn,        // «нет данных о таре для 0,7 л…»
+        tareVariants: t.variants,    // все объёмы позиции
       });
     });
 }
@@ -2201,6 +2512,100 @@ function savePhoto_(ss, sheet, auth, rec, id, created, received, comment) {
 }
 
 /**
+ * Текст разбивки по партиям для колонки «Подсчёт»!V:
+ *   «0.7×1; 0.5×1» — полные бутылки;
+ *   «0.7×894мл» — партия, взвешенная на весах;
+ *   «0.7×1+150мл» — полная + открытый остаток.
+ */
+function partiesText_(parties) {
+  return parties.map(function (p) {
+    const vol = String(p.volumeL).replace(/\.0+$/, '');
+    if (p.weight !== null && p.full === 0) return vol + '×' + p.measuredMl + 'мл';
+    if (p.full === 0 && p.openMl) return vol + '×' + Math.round(p.openMl) + 'мл';
+    let s = vol + '×' + p.full;
+    if (p.openMl) s += '+' + Math.round(p.openMl) + 'мл';
+    if (p.measuredMl !== null) s += '+' + p.measuredMl + 'мл';
+    return s;
+  }).join('; ');
+}
+
+/**
+ * Партии одной записи: [{volumeL, full?, openMl?, weight?}].
+ * Каждая партия независима: у весовой берётся тара и плотность ЕЁ объёма.
+ * Возвращает либо {error}, либо готовые поля для «Подсчёта».
+ */
+function prepareInventoryParties_(item, list) {
+  if (item.unit === 'шт') return { error: 'Партии не для штучных позиций' };
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const raw = list[i] || {};
+    const volumeL = Number(raw.volumeL);
+    if (!(volumeL > 0 && volumeL <= 10)) return { error: 'Некорректный объём в партии' };
+    const vol = Math.round(volumeL * 1000) / 1000;
+    const volumeMl = Math.round(vol * 1000);
+    const full = raw.full === '' || raw.full === null || raw.full === undefined ? 0 : Number(raw.full);
+    if (!(full >= 0 && full < 100000) || !Number.isInteger(full)) {
+      return { error: 'Некорректное количество в партии' };
+    }
+    const openMl = raw.openMl === '' || raw.openMl === null || raw.openMl === undefined ? null : Number(raw.openMl);
+    const weight = raw.weight === '' || raw.weight === null || raw.weight === undefined ? null : Number(raw.weight);
+    if (openMl !== null && !(openMl >= 0 && openMl < 100000)) return { error: 'Некорректный остаток в партии' };
+    if (weight !== null && !(weight >= 0 && weight < 100000)) return { error: 'Некорректный вес в партии' };
+    if (openMl !== null && weight !== null) return { error: 'В партии указаны и вес, и мл' };
+    if (!(full > 0) && openMl === null && weight === null) return { error: 'Пустая партия' };
+    let measuredMl = null, tareG = 0, density = 0, densitySource = '';
+    if (weight !== null) {
+      const tv = tareVariantFor_(item.tareVariants || [], volumeMl);
+      if (!tv || !(tv.tare > 0)) {
+        return { error: item.name + ': ' + missingTareWarn_(item, volumeMl) };
+      }
+      if (!(tv.density > 0)) {
+        return { error: tv.densityWarn || ('Нет плотности для ' + item.name) };
+      }
+      if (!(weight > tv.tare)) {
+        return {
+          error: 'Вес ' + weight + ' г не больше пустой тары ' + tv.tare +
+            ' г — больше похоже на пустую бутылку, проверьте вес',
+        };
+      }
+      measuredMl = Math.round((weight - tv.tare) / tv.density);
+      tareG = tv.tare;
+      density = tv.density;
+      densitySource = tv.densitySource || '';
+    }
+    const ml = full * volumeMl + (measuredMl !== null ? measuredMl : (openMl || 0));
+    out.push({
+      volumeL: vol, volumeMl: volumeMl, full: full, openMl: openMl, weight: weight,
+      measuredMl: measuredMl, tare: tareG, density: density, densitySource: densitySource, ml: ml,
+    });
+  }
+  if (!out.length) return { error: 'Нет партий' };
+  const sum = function (arr, f) { return arr.reduce(function (s, x) { return s + (f(x) || 0); }, 0); };
+  const anyWeight = out.some(function (p) { return p.weight !== null; });
+  const rawTotal = sum(out, function (p) { return p.ml; });
+  const total = anyWeight ? Math.round(rawTotal) : Math.round(rawTotal * 10) / 10;
+  const one = out.length === 1 ? out[0] : null;
+  const sameVol = out.every(function (p) { return p.volumeL === out[0].volumeL; });
+  const openTotal = sum(out, function (p) { return p.openMl; });
+  const weightTotal = sum(out, function (p) { return p.weight; });
+  return {
+    parties: out,
+    total: total,
+    full: sum(out, function (p) { return p.full; }),
+    openMl: openTotal > 0 ? openTotal : null,
+    weight: weightTotal > 0 ? weightTotal : null,
+    volumeL: one ? one.volumeL : null,
+    volumeMl: one ? one.volumeMl : null,
+    usedVolumeL: sameVol ? out[0].volumeL : '',
+    measuredMl: one && one.measuredMl !== null ? one.measuredMl : '',
+    densityCell: one && one.density > 0 ? Math.round(one.density * 1000) / 1000 : '',
+    tareCell: one && one.tare > 0 ? one.tare : '',
+    densitySourceCell: one && one.weight !== null ? one.densitySource : '',
+    partiesText: partiesText_(out),
+  };
+}
+
+/**
  * ИНВЕНТАРИЗАЦИЯ.
  * Бармен присылает: позицию, место, сколько полных бутылок и остаток в открытой
  * (либо в мл «на глаз»/по мерке, либо весом на весах в граммах).
@@ -2216,6 +2621,12 @@ function savePhoto_(ss, sheet, auth, rec, id, created, received, comment) {
  * 0.5): бармен выбирает его на экране подсчёта, потому что одна и та же позиция
  * приходит в литровых, 0,7 и 0,5. Выбранный объём пишется в «Подсчёт»!Q и участвует
  * в «Итого»; открытые бутылки (мл/вес) и штуки считаются как раньше.
+ *
+ * Несколько бутылок разного объёма в одной инвентаризации — массив rec.parties:
+ *   [{volumeL:0.7, full:1}, {volumeL:0.5, full:1}]
+ *   [{volumeL:0.7, weight:1240}, {volumeL:0.5, weight:900}]
+ * Тогда «Итого» — сумма партий, а разбивка пишется в «Подсчёт»!V.
+ * Старые записи без parties считаются как раньше — один объём на всё.
  *
  * Если тот же сотрудник пересчитал ту же позицию на том же месте —
  * старая строка помечается «Актуально = FALSE», в итог идёт новая.
@@ -2244,45 +2655,12 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     if (!item) return { id, status: 'error', error: 'Позиции нет в описи: ' + rec.item };
   }
 
-  const full = rec.full === '' || rec.full === null || rec.full === undefined ? 0 : Number(rec.full);
-  const openMl = rec.openMl === '' || rec.openMl === null || rec.openMl === undefined ? null : Number(rec.openMl);
-  const weight = rec.weight === '' || rec.weight === null || rec.weight === undefined ? null : Number(rec.weight);
+  let full = rec.full === '' || rec.full === null || rec.full === undefined ? 0 : Number(rec.full);
+  let openMl = rec.openMl === '' || rec.openMl === null || rec.openMl === undefined ? null : Number(rec.openMl);
+  let weight = rec.weight === '' || rec.weight === null || rec.weight === undefined ? null : Number(rec.weight);
   if (!(full >= 0 && full < 100000)) return { id, status: 'error', error: 'Некорректное число полных' };
   if (openMl !== null && !(openMl >= 0 && openMl < 100000)) return { id, status: 'error', error: 'Некорректный остаток' };
   if (weight !== null && !(weight >= 0 && weight < 100000)) return { id, status: 'error', error: 'Некорректный вес' };
-
-  // Вес вычитается по таре из листа «Тара»: вес пустой бутылки + плотность.
-  // Нет веса тары или плотности — не угадываем, а честно отказываем.
-  const tareG = item.tare > 0 ? item.tare : 0;
-  const density = item.density > 0 ? item.density : 0;
-  const densitySource = item.densitySource || '';
-  if (weight !== null) {
-    if (!(tareG > 0)) {
-      return { id, status: 'error', error: 'Вес тары не задан для ' + item.name + ': заполните лист «' + SHEETS.tare + '»' };
-    }
-    if (weight <= tareG) {
-      return {
-        id, status: 'error',
-        error: 'Вес ' + weight + ' г не больше пустой тары ' + tareG + ' г — больше похоже на пустую бутылку, проверьте вес',
-      };
-    }
-    if (!(density > 0)) {
-      return { id, status: 'error', error: 'Нет плотности для ' + item.name + ': впишите «плотность_вручную» в лист «' + SHEETS.tare + '»' };
-    }
-  }
-
-  let open = 0;
-  if (item.unit !== 'шт') {
-    if (weight !== null) {
-      // Вес — главный источник: мл = (вес − пустая тара) / плотность.
-      open = Math.max(0, (weight - tareG) / density);
-    } else if (openMl !== null) {
-      open = openMl;
-    }
-  }
-  if (full > 0 && item.unit !== 'шт' && !item.volume && !rec.volumeL) {
-    return { id, status: 'error', error: 'В описи нет объёма бутылки для ' + item.name };
-  }
 
   // Объём закрытой бутылки: телефон присылает выбранный на экране (литры).
   // Не прислал — считаем по Описи, как раньше. Штуки объёма не имеют.
@@ -2295,22 +2673,86 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     volumeL = null; // 0 и пусто — «не выбран», считаем по Описи, как раньше
   }
   if (item.unit === 'шт' || item.category === CUSTOM) volumeL = null;
-  const volumeMl = volumeL !== null ? Math.round(volumeL * 1000) : item.volume;
+  let volumeMl = volumeL !== null ? Math.round(volumeL * 1000) : item.volume;
+  if (full > 0 && item.unit !== 'шт' && !item.volume && !rec.volumeL) {
+    return { id, status: 'error', error: 'В описи нет объёма бутылки для ' + item.name };
+  }
+
+  // Тару выбираем по объёму: точная строка (позиция, объём) →通用-строка
+  // (пустой объём) → нет данных. Старый клиент без volumeL получает вариант
+  // объёма из Описи — как раньше.
+  const tareVolumeMl = volumeL !== null ? Math.round(volumeL * 1000)
+    : (item.bottleL > 0 ? Math.round(item.bottleL * 1000) : 0);
+  const tv = item.tareVariants ? tareVariantFor_(item.tareVariants, tareVolumeMl) : null;
+  const tareG = tv && tv.tare > 0 ? tv.tare : 0;
+  const density = tv && tv.density > 0 ? tv.density : 0;
+  const densitySource = tv ? (tv.densitySource || '') : '';
+  if (weight !== null) {
+    if (!tv || !(tareG > 0)) {
+      return {
+        id, status: 'error',
+        error: item.name + ': ' + missingTareWarn_(item, tareVolumeMl),
+      };
+    }
+    if (weight <= tareG) {
+      return {
+        id, status: 'error',
+        error: 'Вес ' + weight + ' г не больше пустой тары ' + tareG + ' г — больше похоже на пустую бутылку, проверьте вес',
+      };
+    }
+    if (!(density > 0)) {
+      return {
+        id, status: 'error',
+        error: (tv.densityWarn ? tv.densityWarn : 'Нет плотности для ' + item.name +
+          ': впишите «плотность_вручную» или заполните объём, вес полной и вес пустой в лист «' + SHEETS.tare + '»'),
+      };
+    }
+  }
+
+  let open = 0;
+  if (item.unit !== 'шт') {
+    if (weight !== null) {
+      // Вес — главный источник: мл = (вес − пустая тара) / плотность.
+      open = Math.max(0, (weight - tareG) / density);
+    } else if (openMl !== null) {
+      open = openMl;
+    }
+  }
 
   // Для записей по весу миллилитры округляем до целых: весы дают доли грамма,
   // а «Итого» и «Объём по весу» должны совпадать с тем, что видел бармен.
   const rawTotal = item.unit === 'шт' ? full : full * volumeMl + open;
-  const total = weight !== null ? Math.round(rawTotal) : Math.round(rawTotal * 10) / 10;
+  let total = weight !== null ? Math.round(rawTotal) : Math.round(rawTotal * 10) / 10;
   // В таблицу пишем фактический объём: даже если телефон его не прислал,
   // в «Подсчёте» видно, по какому объёму посчитана строка.
-  const usedVolumeL = item.unit !== 'шт' && item.category !== CUSTOM && volumeMl > 0
+  let usedVolumeL = item.unit !== 'шт' && item.category !== CUSTOM && volumeMl > 0
     ? Math.round((volumeMl / 1000) * 1000) / 1000
     : '';
   // Вес и всё, что к нему относится, — только когда реально взвешивали.
-  const measuredMl = weight !== null ? Math.round(open) : '';
-  const densityCell = weight !== null && density > 0 ? Math.round(density * 1000) / 1000 : '';
-  const tareCell = weight !== null && tareG > 0 ? tareG : '';
-  const densitySourceCell = weight !== null ? densitySource : '';
+  let measuredMl = weight !== null ? Math.round(open) : '';
+  let densityCell = weight !== null && density > 0 ? Math.round(density * 1000) / 1000 : '';
+  let tareCell = weight !== null && tareG > 0 ? tareG : '';
+  let densitySourceCell = weight !== null ? densitySource : '';
+
+  // Новый путь: несколько партий разного объёма в одной записи. Старый путь
+  // выше уже посчитал всё по rec.full/openMl/weight/volumeL; здесь заменяем
+  // итог и поля на партии. Нет parties — всё остаётся как раньше.
+  let partiesText = '';
+  if (Array.isArray(rec.parties) && rec.parties.length) {
+    const pp = prepareInventoryParties_(item, rec.parties);
+    if (pp.error) return { id, status: 'error', error: pp.error };
+    full = pp.full;
+    openMl = pp.openMl;
+    weight = pp.weight;
+    volumeMl = pp.volumeMl || item.volume;
+    total = pp.total;
+    usedVolumeL = pp.usedVolumeL;
+    measuredMl = pp.measuredMl;
+    densityCell = pp.densityCell;
+    tareCell = pp.tareCell;
+    densitySourceCell = pp.densitySourceCell;
+    partiesText = pp.partiesText;
+  }
 
   // Пересчёт: гасим прошлые строки этого сотрудника по этой позиции на этом месте
   const last = sheet.getLastRow();
@@ -2333,15 +2775,19 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
   // Дата | Инвентаризация | Сотрудник | Место | Категория | Вид | Позиция | Полных | Открытая, мл |
   // Открытая, вес г | Итого | Ед. | Актуально | Комментарий | Получено | ID | Объём бутылки, л |
   // Плотность, г/мл | Источник плотности | Вес тары, г | Объём по весу, мл
-  // Q–U добавлены в конец: все прежние столбцы остаются на своих местах,
+  // Q–V добавлены в конец: все прежние столбцы остаются на своих местах,
   // ID по-прежнему в P, формулы «Итога инвентаризации» не ломаются.
+  if (str_(sheet.getRange(1, 22).getValue()) !== 'Партии') {
+    sheet.getRange(1, 22).setValue('Партии').setFontWeight('bold');
+    sheet.setColumnWidth(22, 220);
+  }
   addRow_(sheet, [created, "'" + active, auth.name, location, "'" + item.category, item.kind ? "'" + item.kind : '',
     "'" + item.name, full, openMl === null ? '' : openMl, weight === null ? '' : weight,
     total, item.unit, true, invComment, received, "'" + id, usedVolumeL,
-    densityCell, densitySourceCell, tareCell, measuredMl]);
+    densityCell, densitySourceCell, tareCell, measuredMl, partiesText]);
   return { id, status: 'saved', total, volumeL: usedVolumeL === '' ? null : usedVolumeL,
     density: densityCell === '' ? null : densityCell, densitySource: densitySourceCell,
-    measuredMl: measuredMl === '' ? null : measuredMl };
+    measuredMl: measuredMl === '' ? null : measuredMl, parties: partiesText };
 }
 
 /**
@@ -2673,7 +3119,7 @@ function setupInventoryVolume() {
  * Обычно ничего запускать не нужно: пустой лист «Тара» создаётся сам при первом
  * чтении Описи, а прежняя пустая схема (вес полной, расчётная плотность,
  * ID записи) автоматически заменяется минимальной. Здесь лист приводится к
- * схеме принудительно и пишутся шапки «Подсчёт»!R–U: сюда уходят вес,
+ * схеме принудительно и пишутся шапки «Подсчёт»!R–V: сюда уходят вес,
  * плотность, источник и вычисленный объём каждой записи по весу.
  *
  * Повторный запуск безопасен. Лист «Тара» с данными не пересобирается.
@@ -2682,6 +3128,8 @@ function setupTare() {
   const ss = ss_();
   const heads = TARE_HEADERS.slice();
   ensureTareSheet_(ss);
+  const tareSheet = ss.getSheetByName(SHEETS.tare);
+  if (tareSheet) styleTareFullColumn_(tareSheet);
 
   const cnt = ss.getSheetByName(SHEETS.invCounts);
   const added = [];
@@ -2690,6 +3138,7 @@ function setupTare() {
     [19, 'Источник плотности', 150, 0],
     [20, 'Вес тары, г', 120, 0],
     [21, 'Объём по весу, мл', 140, 0],
+    [22, 'Партии', 220, 0],
   ];
   if (cnt) {
     newHeads.forEach(function (h) {
@@ -2704,8 +3153,8 @@ function setupTare() {
   SpreadsheetApp.flush();
 
   const msg = 'Готово. Лист «' + SHEETS.tare + '»: ' + heads.join(' | ') + '.' +
-    (cnt ? ' Шапки «Подсчёта» R–U: ' + (added.length ? added.join(', ') : 'уже были') + '.' : '') +
-    ' Заполните «Тара»: позиция, вес_пустой_г; плотность — по желанию.';
+    (cnt ? ' Шапки «Подсчёта» R–V: ' + (added.length ? added.join(', ') : 'уже были') + '.' : '') +
+    ' Заполните «Тара»: объём, вес полной и вес пустой — плотность посчитается сама.';
   log_('Тара', 'setupTare: ' + msg);
   Logger.log(msg);
   return msg;

@@ -290,20 +290,42 @@ function actTemplates_(ss) {
 
 /**
  * Опись для инвентаризации.
- * Столбцы: Категория | Вид | Позиция | Ед. учёта | Объём тары | Вес пустой тары, г | Плотность | Показывать
+ * Столбцы: Категория | Вид | Позиция | Ед. учёта | Объём тары | Вес пустой тары, г |
+ *          Плотность | Показывать | Код | Ед. в учётной системе |
+ *          Объём бутылки, л | Объём не применяется
+ *
+ * «Объём тары» (E) — старый столбец: объём одной полной бутылки в миллилитрах
+ * (или граммах). Оставлен для совместимости: если новый столбец «Объём бутылки, л»
+ * пуст, объём берётся из него (700 → 0,7 л), поэтому уже заполненная Опись
+ * работает как раньше. Новый столбец — тот же объём в литрах и с дробями:
+ * 1 / 0,7 / 0,5 / 0,75. Бармен на экране подсчёта может выбрать 1 / 0,7 / 0,5,
+ * и этот выбор уходит в «Подсчёт».
+ *
+ * «Объём не применяется» (L, галочка) — для разливного и порционного: экран
+ * подсчёта не предлагает объём, считаем общее количество, как раньше.
  */
 function inventoryItems_(ss) {
   return rows_(ss, SHEETS.invList)
     .filter(r => str_(r[2]) && r[7] === true)
-    .map(r => ({
-      category: str_(r[0]) || 'Прочее',
-      kind: str_(r[1]),
-      name: str_(r[2]),
-      unit: ['мл', 'шт', 'г'].indexOf(str_(r[3])) >= 0 ? str_(r[3]) : 'мл',
-      volume: num_(r[4]),
-      tare: num_(r[5]),
-      density: num_(r[6]),
-    }));
+    .map(r => {
+      const unit = ['мл', 'шт', 'г'].indexOf(str_(r[3])) >= 0 ? str_(r[3]) : 'мл';
+      const volume = num_(r[4]); // старый столбец: мл (г) в полной бутылке
+      const newL = numComma_(r[10]); // новый столбец: литры
+      // Пока новый столбец не заполнен у позиции — объём из старого. Если и там
+      // пусто, объёма нет: позиция считается общим количеством, как раньше.
+      const bottleL = newL > 0 ? newL : (unit !== 'шт' && volume > 0 ? volume / 1000 : 0);
+      return {
+        category: str_(r[0]) || 'Прочее',
+        kind: str_(r[1]),
+        name: str_(r[2]),
+        unit,
+        volume,
+        tare: num_(r[5]),
+        density: num_(r[6]),
+        bottleL: Math.round(bottleL * 1000) / 1000,
+        noVolume: r[11] === true,
+      };
+    });
 }
 
 /* =====================================================================
@@ -2045,6 +2067,12 @@ function savePhoto_(ss, sheet, auth, rec, id, created, received, comment) {
  *   г:   то же, но плотность не нужна (вес и есть ответ)
  *   шт:  просто количество
  *
+ * Объём одной бутылки берётся из Описи (столбец «Объём бутылки, л», если пуст —
+ * старый «Объём тары»). Телефон может прислать свой объём (rec.volumeL = 1 / 0.7 /
+ * 0.5): бармен выбирает его на экране подсчёта, потому что одна и та же позиция
+ * приходит в литровых, 0,7 и 0,5. Выбранный объём пишется в «Подсчёт»!Q и участвует
+ * в «Итого»; открытые бутылки (мл/вес) и штуки считаются как раньше.
+ *
  * Если тот же сотрудник пересчитал ту же позицию на том же месте —
  * старая строка помечается «Актуально = FALSE», в итог идёт новая.
  */
@@ -2090,10 +2118,29 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
       open = Math.max(0, (weight - item.tare) / density);
     }
   }
-  if (full > 0 && item.unit !== 'шт' && !item.volume) {
-    return { id, status: 'error', error: 'В описи нет объёма тары для ' + item.name };
+  if (full > 0 && item.unit !== 'шт' && !item.volume && !rec.volumeL) {
+    return { id, status: 'error', error: 'В описи нет объёма бутылки для ' + item.name };
   }
-  const total = Math.round((item.unit === 'шт' ? full : full * item.volume + open) * 10) / 10;
+
+  // Объём закрытой бутылки: телефон присылает выбранный на экране (литры).
+  // Не прислал — считаем по Описи, как раньше. Штуки объёма не имеют.
+  let volumeL = rec.volumeL === '' || rec.volumeL === null || rec.volumeL === undefined || rec.volumeL === false
+    ? null : Number(rec.volumeL);
+  if (volumeL !== null && volumeL !== 0) {
+    if (!(volumeL > 0 && volumeL <= 10)) return { id, status: 'error', error: 'Некорректный объём бутылки' };
+    volumeL = Math.round(volumeL * 1000) / 1000;
+  } else {
+    volumeL = null; // 0 и пусто — «не выбран», считаем по Описи, как раньше
+  }
+  if (item.unit === 'шт' || item.category === CUSTOM) volumeL = null;
+  const volumeMl = volumeL !== null ? Math.round(volumeL * 1000) : item.volume;
+
+  const total = Math.round((item.unit === 'шт' ? full : full * volumeMl + open) * 10) / 10;
+  // В таблицу пишем фактический объём: даже если телефон его не прислал,
+  // в «Подсчёте» видно, по какому объёму посчитана строка.
+  const usedVolumeL = item.unit !== 'шт' && item.category !== CUSTOM && volumeMl > 0
+    ? Math.round((volumeMl / 1000) * 1000) / 1000
+    : '';
 
   // Пересчёт: гасим прошлые строки этого сотрудника по этой позиции на этом месте
   const last = sheet.getLastRow();
@@ -2114,11 +2161,13 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     ? "'⚠ Нет в первичной описи" + (plainComment ? '. ' + plainComment : '')
     : comment;
   // Дата | Инвентаризация | Сотрудник | Место | Категория | Вид | Позиция | Полных | Открытая, мл |
-  // Открытая, вес г | Итого | Ед. | Актуально | Комментарий | Получено | ID
+  // Открытая, вес г | Итого | Ед. | Актуально | Комментарий | Получено | ID | Объём бутылки, л
+  // Q («Объём бутылки, л») добавлена в конец: все прежние столбцы остаются на
+  // своих местах, ID по-прежнему в P, формулы «Итога инвентаризации» не ломаются.
   addRow_(sheet, [created, "'" + active, auth.name, location, "'" + item.category, item.kind ? "'" + item.kind : '',
     "'" + item.name, full, openMl === null ? '' : openMl, weight === null ? '' : weight,
-    total, item.unit, true, invComment, received, "'" + id]);
-  return { id, status: 'saved', total };
+    total, item.unit, true, invComment, received, "'" + id, usedVolumeL]);
+  return { id, status: 'saved', total, volumeL: usedVolumeL === '' ? null : usedVolumeL };
 }
 
 /**
@@ -2370,6 +2419,78 @@ function setup() {
   Logger.log('Готово. Листы на месте. Папка для фото: ' + folder.getUrl());
 }
 
+/**
+ * РАЗОВАЯ НАСТРОЙКА ОБЪЁМА БУТЫЛКИ — запустить один раз из редактора
+ * (выбрать функцию setupInventoryVolume и нажать «Выполнить»).
+ *
+ * Что делает:
+ *   1. «Опись»!K — шапка «Объём бутылки, л», «Опись»!L — «Объём не применяется».
+ *   2. Заполняет K из старого столбца E («Объём тары», мл): 700 → 0,7; 750 → 0,75.
+ *      Уже заполненные ячейки K не трогает. Дальше владелец правит K руками:
+ *      1 / 0,7 / 0,5 — какой объём у позиции по умолчанию.
+ *   3. «Подсчёт»!Q — шапка «Объём бутылки, л»: сюда пишется объём из каждой записи.
+ *
+ * Повторный запуск безопасен. Без этого запуска приложение тоже работает:
+ * если K пуст, объём берётся из старого E, а экран подсчёта показывает 1 / 0,7 / 0,5.
+ */
+function setupInventoryVolume() {
+  const ss = ss_();
+  const set = ss.getSheetByName(SHEETS.invList);
+  if (!set) throw new Error('В таблице нет листа «' + SHEETS.invList + '»');
+  const cnt = ss.getSheetByName(SHEETS.invCounts);
+
+  // 1. Шапки новых столбцов (только если их ещё нет — чужие подписи не затираем)
+  const heads = [];
+  if (str_(set.getRange(1, 11).getValue()) !== 'Объём бутылки, л') {
+    set.getRange(1, 11).setValue('Объём бутылки, л').setFontWeight('bold');
+    heads.push('K1');
+  }
+  if (str_(set.getRange(1, 12).getValue()) !== 'Объём не применяется') {
+    set.getRange(1, 12).setValue('Объём не применяется').setFontWeight('bold');
+    heads.push('L1');
+  }
+
+  // 2. Объём по умолчанию из старого столбца E — одним куском, чтобы не тормозить
+  let filled = 0;
+  const last = set.getLastRow();
+  if (last >= 2) {
+    const data = set.getRange(2, 1, last - 1, 12).getValues();
+    const out = data.map(r => {
+      const unit = str_(r[3]);
+      const oldMl = num_(r[4]);
+      const cur = numComma_(r[10]);
+      if (cur > 0) return [cur];
+      if (unit === 'шт' || !(oldMl > 0)) return [''];
+      filled++;
+      return [Math.round((oldMl / 1000) * 1000) / 1000];
+    });
+    if (out.length) set.getRange(2, 11, out.length, 1).setValues(out).setNumberFormat('0.###');
+  }
+  // 3. Галочки «объём не применяется»: настоящие чекбоксы, как в других листах
+  set.getRange(2, 12, Math.max(1, last - 1), 1).setDataValidation(
+    SpreadsheetApp.newDataValidation().requireCheckbox().setAllowInvalid(true).build());
+  set.setColumnWidth(11, 130);
+  set.setColumnWidth(12, 170);
+
+  // 4. «Подсчёт»: Q — выбранный объём каждой записи
+  if (cnt) {
+    if (str_(cnt.getRange(1, 17).getValue()) !== 'Объём бутылки, л') {
+      cnt.getRange(1, 17).setValue('Объём бутылки, л').setFontWeight('bold');
+      heads.push('Подсчёт!Q1');
+    }
+    cnt.getRange(2, 17, Math.max(1, cnt.getLastRow() - 1), 1).setNumberFormat('0.###');
+    cnt.setColumnWidth(17, 130);
+  }
+  SpreadsheetApp.flush();
+
+  const msg = 'Готово. Новые шапки: ' + (heads.length ? heads.join(', ') : 'уже были') +
+    '. Объём заполнен из столбца E у ' + filled + ' позиций (можно править: 1 / 0,7 / 0,5).' +
+    ' «Объём не применяется» — галочка для разливного и порционного.';
+  log_('Настройка', 'setupInventoryVolume: ' + msg);
+  Logger.log(msg);
+  return msg;
+}
+
 
 /* =====================================================================
  *  ВИКТОРИНА — банк вопросов и обжалования
@@ -2567,6 +2688,18 @@ function json_(obj) {
 }
 
 function num_(v) { const n = Number(v); return isFinite(n) && v !== '' && v !== null ? n : 0; }
+
+/**
+ * Число из ячейки, которое владелец мог вписать текстом: «0,7» и «0.7» —
+ * одно и то же. Нужно для объёма бутылки: в таблице его пишут в литрах.
+ */
+function numComma_(v) {
+  if (typeof v === 'number') return isFinite(v) ? v : 0;
+  const s = str_(v).replace(/\s/g, '').replace(',', '.');
+  if (!s) return 0;
+  const n = Number(s);
+  return isFinite(n) ? n : 0;
+}
 
 function str_(v) { return v === null || v === undefined ? '' : String(v).trim(); }
 

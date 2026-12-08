@@ -33,6 +33,7 @@ const state = {
   photoDatesRows: [], // тестовый набор считается один раз, время не «плывёт»
   rememberPhotos: false, // запоминать отправленные снимки в истории (для проверки)
   savedPhotos: [],    // «сохранённые» снимки: попадают в историю, как строки листа
+  invMany: false,     // 60 «Виски образец N» — проверка лимита 50 в поиске описи
 };
 
 const DEMO_ZONES = { '1': ['Бар', 'Холодильники', 'За баром'], '2': ['Окно', 'Дверь', 'Склад'] };
@@ -295,6 +296,46 @@ function demoStopList(withHistory) {
 }
 
 
+/**
+ * Опись для демо-инвентаризации.
+ *
+ * Набор специально «неудобный», как в жизни:
+ *  - «Джин» лежит в разделе «Крепкий алкоголь», а открыт «Вино» — проверка
+ *    поиска по всем разделам и подписи раздела в результатах;
+ *  - «Ёжевичный инфьюз» начинается с «Ё» — проверка поиска «ежевичный»;
+ *  - «Тоник для коктелей» без объёма — переключатель 1 / 0,7 / 0,5 без выбора;
+ *  - «Шпатен» с галочкой «объём не применяется» — переключателя нет;
+ *  - «Лайм» в граммах и «Лёд» в штуках — объём не применяется;
+ *  - «Вино Розовое» с объёмом 0,75 — переключатель с «чужим» значением из Описи;
+ *  - Gift-shop — бармену не показывается (роль), проверяется фильтр.
+ */
+function demoInventory() {
+  return [
+    { category: 'Алкоголь', kind: 'Вино', name: 'Вино Розовое Прованс', unit: 'мл', volume: 750, tare: 0, density: 0, bottleL: 0.75, noVolume: false },
+    { category: 'Алкоголь', kind: 'Вино', name: 'Просекко Брют', unit: 'мл', volume: 750, tare: 0, density: 0, bottleL: 0.75, noVolume: false },
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Монки 47', unit: 'мл', volume: 700, tare: 0, density: 0, bottleL: 0.7, noVolume: false },
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джин Бифитер', unit: 'мл', volume: 700, tare: 0, density: 0, bottleL: 0.7, noVolume: false },
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Ром Гавана Клуб 7', unit: 'мл', volume: 1000, tare: 0, density: 0, bottleL: 1, noVolume: false },
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Ёжевичный инфьюз ПФ', unit: 'мл', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: false },
+    { category: 'Безалкогольное', kind: 'Соки и воды', name: 'Тоник для коктелей', unit: 'мл', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: false },
+    { category: 'Безалкогольное', kind: 'Соки и воды', name: 'Сок Апельсиновый', unit: 'мл', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: false },
+    { category: 'Безалкогольное', kind: 'Молочное и сыр', name: 'Сливки 11%', unit: 'мл', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: true },
+    { category: 'Пиво и сидр', kind: 'Разливное', name: 'Шпатен Мюнхен св', unit: 'мл', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: true },
+    { category: 'Продукты', kind: 'Фрукты, ягоды, зелень', name: 'Лайм', unit: 'г', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: false },
+    { category: 'Продукты', kind: 'Заморозка', name: 'Лёд', unit: 'шт', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: false },
+    { category: 'Gift-shop', kind: 'CD', name: 'CD "Manifeste" Тигран Амасян', unit: 'шт', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: false },
+    { category: 'Gift-shop', kind: 'Книги', name: 'Книга "Джаз в Армении"', unit: 'шт', volume: 0, tare: 0, density: 0, bottleL: 0, noVolume: false },
+  ];
+}
+
+/** 60 позиций с общим словом «образец» — проверка лимита «показаны первые 50». */
+function demoInventoryMany() {
+  return Array.from({ length: 60 }, (_, i) => ({
+    category: 'Алкоголь', kind: 'Виски', name: 'Ром образец ' + String(i + 1).padStart(2, '0'),
+    unit: 'мл', volume: 700, tare: 0, density: 0, bottleL: 0.7, noVolume: false,
+  }));
+}
+
 const acts = [
   {
     name: 'Мята — очистка', type: 'простой', output: { item: 'Мята (листья)', unit: 'г', qty: 0 },
@@ -354,7 +395,10 @@ function config() {
     ttk: [
       { name: 'Хуго', category: 'Игристое', glass: 'Винный', method: 'Билд', ingredients: ['Просекко 100', 'Бузина 20'], garnish: 'Мята', notes: '', photoId: '' },
     ],
-    inventory: { active: 'Ноябрь', locations: ['Склад'], giftLocations: ['Кабинет'], items: [] },
+    inventory: {
+      active: 'Ноябрь', locations: ['Склад'], giftLocations: ['Кабинет'],
+      items: state.invMany ? [...demoInventoryMany(), ...demoInventory()] : demoInventory(),
+    },
     acts,
     shelfLife: [
       { name: 'Мята (листья)', short: '', hours: 24, note: '' },
@@ -511,11 +555,12 @@ const server = http.createServer((req, res) => {
           : state.photoDates === 'many' ? demoPhotoMany() : [];
       }
       else if (k === 'resetphotos') { state.photoRuns = {}; state.photoUndef = false; state.savedPhotos = []; }
+      else if (k === 'invmany') state.invMany = v !== '0';
       else if (k === 'rememberphotos') state.rememberPhotos = v !== '0';
       else if (k in state.features) state.features[k] = v !== 'off';
     }
     return json(res, { ok: true, features: state.features, pairsOn: state.pairsOn, photoUndef: state.photoUndef,
-      photoDates: state.photoDates, rememberPhotos: state.rememberPhotos });
+      photoDates: state.photoDates, rememberPhotos: state.rememberPhotos, invMany: state.invMany });
   }
   if (url.pathname === '/__log') return json(res, { ok: true, posts: state.posts });
   if (url.pathname === '/__clear-log') { state.posts = []; return json(res, { ok: true }); }

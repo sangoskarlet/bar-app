@@ -381,7 +381,7 @@ function screenHome() {
     ? [ // Админ: только эти плитки
       sectionOn('transfer') ? tile('transfer', 'Перенос', 'между точками', () => go(screenItemsForm, 'transfer')) : null,
       sectionOn('writeoff') ? tile('writeoff', 'Списание', 'бой, порча, брак', () => go(screenItemsForm, 'writeoff')) : null,
-      sectionOn('inventory') ? tile('gift', 'Gift-shop', 'инвентаризация', () => go(screenInventory)) : null,
+      sectionOn('inventory') ? tile('gift', 'Gift-shop', 'инвентаризация', openInventory) : null,
       sectionOn('quiz') ? tile('quiz', 'Викторина', 'вопросы смены', () => go(screenQuizStart)) : null,
       sectionOn('duel') ? tile('duel', 'Дуэль', 'два игрока', openDuel) : null,
     ]
@@ -392,7 +392,7 @@ function screenHome() {
       sectionOn('stoplist') ? tile('stoplist', 'Стоп-лист', 'что закончилось', () => go(screenStopList)) : null,
       sectionOn('checklists') ? tile('checklist', 'Чек-листы', 'смены и заготовки', () => go(screenChecklists)) : null,
       sectionOn('ttk') ? tile('ttk', 'ТТК', 'рецептуры', () => go(screenTtkList)) : null,
-      sectionOn('inventory') ? tile('inv', 'Инвентаризация', 'подсчёт остатков', () => go(screenInventory)) : null,
+      sectionOn('inventory') ? tile('inv', 'Инвентаризация', 'подсчёт остатков', openInventory) : null,
       sectionOn('quiz') ? tile('quiz', 'Викторина', 'вопросы смены', () => go(screenQuizStart)) : null,
       sectionOn('duel') ? tile('duel', 'Дуэль', 'два игрока', openDuel) : null,
       sectionOn('acts') ? actsTile() : null,
@@ -2948,11 +2948,16 @@ function screenTtkCard(t) {
 
 // =====================================================================
 //  ИНВЕНТАРИЗАЦИЯ
-//  Экран 1: место + категории.  Экран 2: виды / позиции.  Экран 3: ввод.
+//  Экран 1: место + поиск по всей описи + категории.
+//  Экран 2: виды / позиции (поиск тоже по всей описи).
+//  Экран 3: ввод количества, объёма закрытой бутылки и остатка.
 // =====================================================================
 
-/** Подсчёт итога — та же формула, что на сервере (сервер всё равно пересчитает сам). */
-function invTotal(item, full, openMl, weight) {
+/**
+ * Подсчёт итога — та же формула, что на сервере (сервер всё равно пересчитает сам).
+ * volumeMl — выбранный объём закрытой бутылки в мл; null — берём объём из Описи.
+ */
+function invTotal(item, full, openMl, weight, volumeMl = null) {
   if (item.unit === 'шт') return full;
   let open = 0;
   if (openMl !== null) open = openMl;
@@ -2960,16 +2965,35 @@ function invTotal(item, full, openMl, weight) {
     const density = item.unit === 'г' ? 1 : item.density;
     open = item.tare && density ? Math.max(0, (weight - item.tare) / density) : 0;
   }
-  return Math.round((full * (item.volume || 0) + open) * 10) / 10;
+  const bottle = volumeMl !== null && volumeMl !== undefined ? volumeMl : (item.volume || 0);
+  return Math.round((full * bottle + open) * 10) / 10;
 }
+
+/** «0.7» → «0,7», «1» → «1»: объём бутылки в литрах, точность до миллилитра. */
+function volumeText(litres) {
+  const v = Math.round(Number(litres) * 1000) / 1000;
+  return String(isFinite(v) ? v : 0).replace('.', ',');
+}
+
 function invSummary(r) {
   if (r.category === 'Нет в описи') return `нет в описи, ${r.unit === 'шт' ? r.full : r.openMl} ${r.unit}`;
   const parts = [`полных ${r.full || 0}`];
+  if (r.volumeL !== null && r.volumeL !== undefined && r.volumeL !== '') {
+    parts.push(`бутылка ${volumeText(r.volumeL)} л`);
+  }
   if (r.openMl !== null && r.openMl !== undefined) parts.push(`открытая ${r.openMl} мл`);
   if (r.weight !== null && r.weight !== undefined) parts.push(`вес ${r.weight} г`);
   return parts.join(', ');
 }
 const fmtNum = n => Number(n).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
+
+/** Вход в инвентаризацию с главной: поиск начинается с чистого листа. */
+function openInventory() {
+  invSearchUi.root = '';
+  invSearchUi.section = null;
+  invSearchUi.query = '';
+  go(screenInventory);
+}
 
 /** Что Я уже посчитал в этой инвентаризации на этом месте (из очереди и истории). */
 async function myCounts(location) {
@@ -2980,9 +3004,89 @@ async function myCounts(location) {
   const map = new Map();
   for (const r of all) {
     const item = inv.items.find(it => it.category === r.category && it.name === r.item);
-    if (item) map.set(r.category + '|' + r.item, invTotal(item, r.full || 0, r.openMl ?? null, r.weight ?? null));
+    if (item) {
+      // Объём, с которым записали строку (если телефон его присылал).
+      const v = r.volumeL !== null && r.volumeL !== undefined && r.volumeL !== '' ? Number(r.volumeL) * 1000 : null;
+      map.set(r.category + '|' + r.item, invTotal(item, r.full || 0, r.openMl ?? null, r.weight ?? null, v));
+    }
   }
   return map;
+}
+
+// ---------------------------------------------------------------------
+//  ПОИСК ПО ВСЕЙ ОПИСИ (не только по открытому разделу)
+//
+//  Владелец: «сделать чтобы поиск работал по всем разделам, а не только
+//  по тому, в котором ты находишься». Поэтому строка поиска ищет по всем
+//  позициям, которые можно считать на этом месте, а под названием каждой
+//  находки стоит раздел («Алкоголь · Виски») — иначе непонятно, почему
+//  «Джин» нашёлся, когда открыт раздел «Вино».
+//
+//  Сравнение — nameKey(): регистр, «ё»→«е», лишние пробелы. Сначала
+//  совпадения с началом названия, потом подстрока в названии, потом
+//  раздел/вид. Пустой запрос — обычный список разделов (ничего не ищем).
+//  Данные инвентаризации уже на телефоне, сеть не нужна.
+// ---------------------------------------------------------------------
+const INV_SEARCH_LIMIT = 50;
+
+/** Что показывает строка поиска: запрос на главном экране и внутри раздела. */
+const invSearchUi = { root: '', section: null, query: '' };
+
+/** Позиции, которые можно считать на этом месте: роль + Gift-shop. */
+function invItemsAt(location) {
+  const isGiftPlace = giftLocs().includes(location);
+  return invScope().items.filter(it => isGiftPlace === (it.category === GIFT));
+}
+
+/** Раздел позиции одной строкой: «Алкоголь · Виски». */
+function invPlace(it) {
+  return [it.category, it.kind].filter(Boolean).join(' · ');
+}
+
+/**
+ * Совпадения по всей описи. Возвращает { list, total, limited }.
+ * list уже обрезан до INV_SEARCH_LIMIT, total — сколько нашлось всего.
+ */
+function invSearch(items, query) {
+  const q = nameKey(query);
+  if (!q) return { list: [], total: 0, limited: false };
+  const byNameStart = [], byNamePart = [], bySection = [];
+  for (const it of items) {
+    const n = nameKey(it.name);
+    if (n.startsWith(q)) byNameStart.push(it);
+    else if (n.includes(q)) byNamePart.push(it);
+    else if (nameKey(it.category).includes(q) || nameKey(it.kind).includes(q) ||
+      nameKey(invPlace(it)).includes(q)) bySection.push(it);
+  }
+  const byName = (a, b) => nameKey(a.name).localeCompare(nameKey(b.name), 'ru');
+  const all = [...byNameStart.sort(byName), ...byNamePart.sort(byName), ...bySection.sort(byName)];
+  return { list: all.slice(0, INV_SEARCH_LIMIT), total: all.length, limited: all.length > INV_SEARCH_LIMIT };
+}
+
+/** Строка позиции: название, под ним раздел, справа — уже посчитанное. */
+function invItemRow(it, counts, { place = false } = {}) {
+  const key = it.category + '|' + it.name;
+  return h('button', { class: 'row', onclick: () => go(screenInvCount, it) },
+    h('span', { class: 'row-main' },
+      h('span', { class: 'row-title' }, it.name),
+      place ? h('span', { class: 'row-sub' }, invPlace(it)) : null),
+    counts.has(key) ? h('span', { class: 'ok-text' }, `✓ ${fmtNum(counts.get(key))} ${it.unit}`)
+      : h('span', { class: 'muted' }, '—'));
+}
+
+/** Блок результатов поиска: «найдено N», строки с разделом, пустой ответ словами. */
+function invSearchBlock(items, query, counts) {
+  const res = invSearch(items, query);
+  if (!res.total) {
+    return [h('p', { class: 'hint left' },
+      `По запросу «${query.trim()}» ничего нет. Проверьте название — искать можно по слову из названия или по разделу.`)];
+  }
+  return [
+    h('p', { class: 'muted inv-found' }, res.limited
+      ? `Найдено: ${res.total} · показаны первые ${INV_SEARCH_LIMIT}, уточните запрос`
+      : `Найдено: ${res.total}`),
+    ...res.list.map(it => invItemRow(it, counts, { place: true })),
+  ];
 }
 
 // ---------------------------------------------------------------------
@@ -3135,9 +3239,17 @@ function screenInventory() {
   const body = h('div', {});
   const locBox = h('div', { class: 'chips' });
   const scope = invScope();
+  // Строка поиска на главном экране инвентаризации: ищет по ВСЕЙ описи,
+  // а не только внутри раздела, в который зашли. Запрос запоминается в
+  // invSearchUi, чтобы вернуться к результатам после подсчёта позиции.
+  const search = h('input', {
+    type: 'search', class: 'search', autocomplete: 'off',
+    placeholder: 'Поиск по всей описи: название или раздел',
+    value: invSearchUi.root,
+  });
   // Если место одно — не спрашиваем, выбираем сразу
   if (scope.locations.length > 1) root.append(h('p', { class: 'label' }, 'Где считаете?'), locBox);
-  root.append(body);
+  root.append(search, body);
 
   async function draw() {
     let loc = await db.get('kv', 'invLocation');
@@ -3153,16 +3265,24 @@ function screenInventory() {
 
     const counts = await myCounts(loc);
     // В Кабинете и на Витрине считаем только Gift-shop, на барах и складах — всё остальное
-    const isGiftPlace = giftLocs().includes(loc);
-    const here = scope.items.filter(it => isGiftPlace === (it.category === GIFT));
+    const here = invItemsAt(loc);
     const voice = voiceButton(() => voiceInventory(here));
+    const custom = q => h('button', { class: 'secondary', onclick: () => go(screenInvCustom, { name: q }) }, '+ Нет в описи');
+
+    // Непустой запрос — результаты по всей описи с подписью раздела.
+    if (invSearchUi.root.trim()) {
+      body.replaceChildren(...invSearchBlock(here, invSearchUi.root, counts),
+        custom(invSearchUi.root.trim()),
+        h('button', { class: 'secondary', onclick: () => { invSearchUi.root = ''; search.value = ''; draw(); } }, 'Очистить поиск'));
+      return;
+    }
+
     const cats = {};
     here.forEach(it => {
       const c = (cats[it.category] = cats[it.category] || { total: 0, done: 0 });
       c.total++;
       if (counts.has(it.category + '|' + it.name)) c.done++;
     });
-    const customBtn = h('button', { class: 'secondary', onclick: () => go(screenInvCustom, {}) }, '+ Нет в описи');
     const catNames = Object.keys(cats);
     if (catNames.length === 1) {
       // Одна категория (Gift-shop у админа) — сразу показываем её разделы: CD, Книги, Сувениры…
@@ -3176,68 +3296,106 @@ function screenInventory() {
       body.replaceChildren(voice, h('p', { class: 'label' }, cat),
         ...Object.entries(kinds).map(([kind, k]) => h('button', { class: 'row', onclick: () => go(screenInvItems, cat, kind || null) },
           h('span', {}, kind || 'Без раздела'), h('span', { class: k.done === k.total ? 'ok-text' : 'muted' }, `${k.done} / ${k.total}`))),
-        customBtn);
+        custom());
       return;
     }
     body.replaceChildren(voice, h('p', { class: 'label' }, 'Категория'),
       ...Object.entries(cats).map(([cat, c]) => h('button', { class: 'row', onclick: () => go(screenInvItems, cat, null) },
         h('span', {}, cat), h('span', { class: c.done === c.total ? 'ok-text' : 'muted' }, `${c.done} / ${c.total}`))),
-      customBtn);
+      custom());
   }
+  search.addEventListener('input', () => { invSearchUi.root = search.value; draw(); });
   draw();
   return root;
 }
 
-/** Список видов внутри категории (если они есть) или сразу позиции. */
+/**
+ * Список видов внутри категории (если они есть) или сразу позиции.
+ * Строка поиска здесь тоже ищет по ВСЕЙ описи: владелец ищет «Джин», стоя
+ * в «Вине», и видит раздел каждой находки. Пустой запрос — прежний список.
+ */
 function screenInvItems(category, kind) {
   const inv = config.inventory;
   const inCat = inv.items.filter(it => it.category === category);
   const kinds = [...new Set(inCat.map(it => it.kind).filter(Boolean))];
   const title = kind ? `${category} · ${kind}` : category;
+  // Запрос живёт в invSearchUi, пока мы в том же разделе: после подсчёта
+  // позиции и возврата строка поиска и результаты остаются на месте.
+  if (!invSearchUi.section || invSearchUi.section.category !== category ||
+      invSearchUi.section.kind !== (kind || '')) {
+    invSearchUi.section = { category, kind: kind || '' };
+    invSearchUi.query = '';
+  }
   const root = h('main', { class: 'screen' }, header(title));
   const body = h('div', {});
-  const search = h('input', { type: 'search', placeholder: 'Поиск…', class: 'search' });
+  const search = h('input', {
+    type: 'search', class: 'search', autocomplete: 'off',
+    placeholder: 'Поиск по всей описи: название или раздел',
+    value: invSearchUi.query,
+  });
   const scope = inCat.filter(it => !kind || it.kind === kind);
   root.append(voiceButton(() => voiceInventory(scope)), search, body);
 
   async function draw() {
     const loc = await db.get('kv', 'invLocation');
     const counts = await myCounts(loc);
-    const q = search.value.trim().toLowerCase();
+    const q = invSearchUi.query.trim();
+    const here = invItemsAt(loc);
+    const custom = h('button', { class: 'secondary', onclick: () => go(screenInvCustom, { name: q }) }, '+ Нет в описи');
+
+    // Поиск — по всем позициям, доступным на этом месте, независимо от раздела.
+    if (q) {
+      body.replaceChildren(...invSearchBlock(here, q, counts), custom,
+        h('button', { class: 'secondary', onclick: () => { invSearchUi.query = ''; search.value = ''; draw(); } }, 'Очистить поиск'));
+      return;
+    }
 
     // Если в категории есть виды и вид ещё не выбран (и нет поиска) — показываем виды
-    if (!kind && kinds.length > 1 && !q) {
+    if (!kind && kinds.length > 1) {
       body.replaceChildren(...kinds.map(k => {
         const list = inCat.filter(it => it.kind === k);
         const done = list.filter(it => counts.has(it.category + '|' + it.name)).length;
         return h('button', { class: 'row', onclick: () => go(screenInvItems, category, k) },
           h('span', {}, k), h('span', { class: done === list.length ? 'ok-text' : 'muted' }, `${done} / ${list.length}`));
-      }), ...inCat.filter(it => !it.kind).map(itemRow));
+      }), ...inCat.filter(it => !it.kind).map(it => invItemRow(it, counts)));
       return;
     }
-    const list = inCat.filter(it => (!kind || it.kind === kind) && (!q || it.name.toLowerCase().includes(q)));
-    body.replaceChildren(...(list.length ? list.map(itemRow) : [h('p', { class: 'hint' }, 'Ничего не найдено')]),
-      h('button', { class: 'secondary', onclick: () => go(screenInvCustom, { name: search.value.trim() }) }, '+ Нет в описи'));
-
-    function itemRow(it) {
-      const key = it.category + '|' + it.name;
-      return h('button', { class: 'row', onclick: () => go(screenInvCount, it) },
-        h('span', {}, it.name),
-        counts.has(key) ? h('span', { class: 'ok-text' }, `✓ ${fmtNum(counts.get(key))} ${it.unit}`) : h('span', { class: 'muted' }, '—'));
-    }
+    const list = inCat.filter(it => !kind || it.kind === kind);
+    body.replaceChildren(...(list.length ? list.map(it => invItemRow(it, counts)) : [h('p', { class: 'hint' }, 'Ничего не найдено')]),
+      custom);
   }
-  search.addEventListener('input', draw);
+  search.addEventListener('input', () => { invSearchUi.query = search.value; draw(); });
   draw();
   return root;
 }
 
-/** Ввод: полные + остаток (мл или вес). Итог считается сразу на экране. */
+/**
+ * Ввод: закрытые бутылки + остаток (мл или вес) + объём одной бутылки.
+ *
+ * Объём закрытой бутылки берём из Описи: новый столбец «Объём бутылки, л»
+ * (bottleL), а если он пуст — старый «Объём тары» (volume, 700 → 0,7).
+ * Рядом с количеством полных — быстрый выбор 1 / 0,7 / 0,5: одна и та же
+ * позиция приходит в литровых, 0,7 и 0,5, и бармен выбирает, что стоит на
+ * полке. Выбор уходит в запись (volumeL) и участвует в «Итого».
+ *
+ * Объёма нет (разливное, ПФ, фрукты) — экран как раньше: одно «Количество».
+ * Для мл-позиций без объёма набор 1 / 0,7 / 0,5 всё равно показываем, но без
+ * предвыбранного значения: выбрал объём — считаем бутылками, не выбрал —
+ * общим количеством. Ничего не угадываем.
+ * «Объём не применяется» (галочка в Описи) убирает переключатель совсем.
+ */
 function screenInvCount(item, prefill = null) {
   const inv = config.inventory;
   const canWeigh = item.unit !== 'шт' && item.tare > 0 && (item.unit === 'г' || item.density > 0);
-  // Нет объёма тары (фрукты, ПФ, разливное) — «полных бутылок» не бывает, вводим общее количество
-  const byBottle = item.unit !== 'шт' && item.volume > 0;
-  const state = { full: '', open: '', mode: 'ml' }; // mode: 'ml' | 'weight'
+  // Объём по умолчанию: K (bottleL) или старый E (volume, мл). 0 — объёма нет.
+  const defaultL = item.bottleL > 0 ? Number(item.bottleL)
+    : (item.volume > 0 ? Math.round((item.volume / 1000) * 1000) / 1000 : 0);
+  // Штуки объём не имеют. «Объём не применяется» — разливное и порционное.
+  // «мл» без объёма — переключатель показываем, но без предвыбранного значения.
+  const volumeAllowed = item.unit !== 'шт' && item.noVolume !== true && (item.unit === 'мл' || defaultL > 0);
+  const volumeUnit = item.unit === 'г' ? 'кг' : 'л';
+  const state = { full: '', open: '', mode: 'ml', volumeL: defaultL > 0 ? defaultL : null };
+  const byBottle = () => volumeAllowed && state.volumeL !== null && state.volumeL > 0;
   const fmtIn = v => (v === null || v === undefined ? '' : String(v).replace('.', ','));
   function applyVoice(p) {
     if (!p) return;
@@ -3253,8 +3411,20 @@ function screenInvCount(item, prefill = null) {
     const full = state.full === '' ? 0 : parseQty(state.full);
     const open = state.open === '' ? null : parseQty(state.open);
     if (!(full >= 0) || (open !== null && !(open >= 0))) { totalEl.textContent = 'Проверьте цифры'; return; }
-    const t = invTotal(item, full, state.mode === 'ml' ? open : null, state.mode === 'weight' ? open : null);
-    totalEl.textContent = `Итого: ${fmtNum(t)} ${item.unit}`;
+    const volumeMl = byBottle() ? Math.round(state.volumeL * 1000) : null;
+    const t = invTotal(item, full, state.mode === 'ml' ? open : null, state.mode === 'weight' ? open : null, volumeMl);
+    // Вторая строка — как посчитано: «2 × 0,7 л + 150 мл». Владельцу и бармену
+    // видно, что объём действительно участвует в итоге.
+    const parts = [`Итого: ${fmtNum(t)} ${item.unit}`];
+    if (byBottle()) {
+      const add = [];
+      if (full) add.push(`${full} × ${volumeText(state.volumeL)} ${volumeUnit}`);
+      if (state.mode === 'ml' && open !== null && open > 0) add.push(`${fmtNum(open)} мл`);
+      if (state.mode === 'weight' && open !== null) add.push('по весу');
+      totalEl.replaceChildren(parts[0], add.length ? h('span', { class: 'total-calc' }, add.join(' + ')) : null);
+    } else {
+      totalEl.replaceChildren(parts[0]);
+    }
   }
 
   const fullInput = h('input', { type: 'text', inputmode: 'numeric', placeholder: '0', class: 'qty big', value: state.full, oninput: e => { state.full = e.target.value; update(); } });
@@ -3268,13 +3438,46 @@ function screenInvCount(item, prefill = null) {
   const modeBox = h('div', { class: 'chips' });
   function drawMode() {
     openLabel.textContent = state.mode === 'ml'
-      ? (byBottle ? `Открытая: остаток, ${item.unit}` : `Количество, ${item.unit}`)
-      : (byBottle ? 'Открытая: вес на весах вместе с бутылкой, г' : 'Вес на весах вместе с тарой, г');
+      ? (byBottle() ? `Открытая: остаток, ${item.unit}` : `Количество, ${item.unit}`)
+      : (byBottle() ? 'Открытая: вес на весах вместе с бутылкой, г' : 'Вес на весах вместе с тарой, г');
     modeBox.replaceChildren(
       h('button', { class: 'chip' + (state.mode === 'ml' ? ' on' : ''), onclick: () => { state.mode = 'ml'; drawMode(); update(); } }, `В ${item.unit}`),
       canWeigh ? h('button', { class: 'chip' + (state.mode === 'weight' ? ' on' : ''), onclick: () => { state.mode = 'weight'; drawMode(); update(); } }, 'Весом') : null);
   }
-  drawMode();
+
+  // ---- Объём закрытой бутылки: 1 / 0,7 / 0,5 (+ значение из Описи, если другое)
+  const volLabel = h('p', { class: 'label' }, 'Объём закрытой бутылки');
+  const volBox = h('div', { class: 'chips inv-volume' });
+  const volHint = h('p', { class: 'muted inv-volume-hint' });
+  function volumeOptions() {
+    const base = [1, 0.7, 0.5];
+    if (defaultL > 0 && !base.some(v => Math.abs(v - defaultL) < 1e-9)) base.push(defaultL);
+    return base.sort((a, b) => b - a);
+  }
+  function drawVolume() {
+    volBox.replaceChildren(...volumeOptions().map(v => h('button', {
+      class: 'chip' + (state.volumeL !== null && Math.abs(state.volumeL - v) < 1e-9 ? ' on' : ''),
+      onclick: () => { state.volumeL = v; drawVolume(); drawFields(); update(); },
+    }, `${volumeText(v)} ${volumeUnit}`)));
+    volHint.textContent = defaultL > 0
+      ? `В Описи: ${volumeText(defaultL)} ${volumeUnit}. Если бутылка другая — выберите объём, итог пересчитается.`
+      : (state.volumeL === null
+        ? 'В Описи объём не задан. Выберите объём, если считаете закрытыми бутылками; иначе введите общее количество.'
+        : 'Объём выбран вручную: в Описи он не задан.');
+  }
+
+  // ---- Поля экрана: что показывать, зависит от того, считаем ли бутылками
+  const fields = h('div', {});
+  function drawFields() {
+    const kids = [];
+    if (item.unit === 'шт' || byBottle()) {
+      kids.push(h('p', { class: 'label' }, item.unit === 'шт' ? 'Количество, шт' : 'Полных (закрытых)'), stepper);
+    }
+    if (volumeAllowed) kids.push(volLabel, volBox, volHint);
+    if (item.unit !== 'шт') kids.push(modeBox, openLabel, openInput);
+    fields.replaceChildren(...kids);
+    drawMode();
+  }
 
   const comment = h('textarea', { rows: '2', placeholder: 'Комментарий (необязательно)' });
   const saveBtn = h('button', { class: 'primary' }, 'Сохранить');
@@ -3285,11 +3488,16 @@ function screenInvCount(item, prefill = null) {
     if (state.full === '' && state.open === '') return toast('Введите количество (можно 0)', 'bad');
     if (!(full >= 0) || !Number.isInteger(full)) return toast('Полных — целое число', 'bad');
     if (open !== null && !(open >= 0)) return toast('Проверьте остаток', 'bad');
+    // Объём нужен, только если считаем закрытыми бутылками. Не угадываем.
+    if (full > 0 && item.unit !== 'шт' && !byBottle()) {
+      return toast(volumeAllowed ? 'Выберите объём закрытой бутылки' : 'Впишите общее количество без полных', 'bad');
+    }
     saveBtn.disabled = true;
     await enqueue({
       type: 'inventory', name: session.name, pin: session.pin,
       session: inv.active, location: loc, category: item.category, kind: item.kind, item: item.name,
       full,
+      volumeL: byBottle() ? state.volumeL : null,
       openMl: item.unit !== 'шт' && state.mode === 'ml' ? open : null,
       weight: item.unit !== 'шт' && state.mode === 'weight' ? open : null,
       comment: comment.value.trim(),
@@ -3306,20 +3514,21 @@ function screenInvCount(item, prefill = null) {
     const p = parseInventoryPhrase(alts[0], { item });
     applyVoice(p);
     fullInput.value = state.full; openInput.value = state.open;
-    drawMode(); update();
+    drawFields(); update();
     heardBox.textContent = `🎤 «${alts[0]}» — проверьте цифры`;
     heardBox.classList.remove('hidden');
   }, '🎤 Сказать цифры');
   root.append(
-    h('p', { class: 'muted' }, [item.category, item.kind, item.volume ? `тара ${item.volume} ${item.unit}` : ''].filter(Boolean).join(' · ')),
-    heardBox, voiceAgain,
-    ...(item.unit === 'шт' || byBottle
-      ? [h('p', { class: 'label' }, item.unit === 'шт' ? 'Количество, шт' : 'Полных (закрытых)'), stepper] : []),
-    ...(item.unit !== 'шт' ? [modeBox, openLabel, openInput] : []),
+    h('p', { class: 'muted' }, [item.category, item.kind,
+      defaultL > 0 ? `бутылка ${volumeText(defaultL)} ${volumeUnit}` : '',
+      item.noVolume === true ? 'объём не применяется' : ''].filter(Boolean).join(' · ')),
+    heardBox, voiceAgain, fields,
     totalEl, comment, saveBtn,
   );
+  drawVolume();
+  drawFields();
   update();
-  if (!prefill) setTimeout(() => (item.unit === 'шт' || byBottle ? fullInput : openInput).focus(), 50);
+  if (!prefill) setTimeout(() => (item.unit === 'шт' || byBottle() ? fullInput : openInput).focus(), 50);
   return root;
 }
 

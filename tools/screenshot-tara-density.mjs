@@ -271,7 +271,7 @@ async function main() {
     await clickByText('.screen .chip', 'По весу');
     await waitFor('document.querySelector(".screen .inv-weight")', 15000, 'поле веса');
     s = await readScreen();
-    assert(norm(s.weightInfo).includes('тара 430 г (любой объём)'), '通用-строка в подписи: ' + norm(s.weightInfo));
+    assert(norm(s.weightInfo).includes('тара по умолчанию: 430 г'), '通用-строка в подписи: ' + norm(s.weightInfo));
     // Объём один (0,7 из Описи) — кнопок нет,通用-строка не стала кнопкой.
     assert(norm(s.body).includes('Объём: 0,7 л'), 'один объём подписан без кнопок: ' + norm(s.body).slice(0, 200));
     assert(!norm(s.body).includes('любой объём л'), '通用 не превратилась в кнопку');

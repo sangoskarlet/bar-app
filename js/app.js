@@ -2969,16 +2969,48 @@ function invTotal(item, full, openMl, weight, volumeMl = null, tare = item.tare,
   return Math.round((full * bottle + open) * 10) / 10;
 }
 
-/** Тара позиции для объёма: точный объём →通用-строка → null. */
-function invTareVariant(item, volumeMl) {
-  const variants = Array.isArray(item.tareVariants) ? item.tareVariants : [];
-  const ml = Math.round(Number(volumeMl) || 0);
+/**
+ * Объём тары → миллилитры. Сервер уже отдаёт число в мл, но клиент должен
+ * понимать и «0,75», «0.75», «750 мл», «0,75 л» — на случай старого кэша,
+ * ручной подстановки и демо-данных. Явно литры (< 10) умножаем на 1000.
+ */
+const TARE_VOLUME_TOLERANCE_ML = 5;
+function tareVolumeMl(v) {
+  const numMl = n => (!isFinite(n) || !(n > 0) ? 0 : Math.round(n < 10 ? n * 1000 : n));
+  if (typeof v === 'number') return numMl(v);
+  const s = String(v === null || v === undefined ? '' : v).toLowerCase().trim();
+  if (!s) return 0;
+  const m = /(\d+(?:[.,]\d+)?)/.exec(s.replace(/\s+/g, ''));
+  if (!m) return 0;
+  const n = Number(m[1].replace(',', '.'));
+  if (!isFinite(n) || !(n > 0)) return 0;
+  const unit = s.replace(/[\d.,\s]/g, '');
+  const liters = /^(л|литр\w*|l|lt|liter\w*)$/.test(unit);
+  return Math.round(liters || n < 10 ? n * 1000 : n);
+}
+
+/** Тара позиции для объёма: ближайший ±5 мл →通用-строка → null. */
+function pickTareVariant(variants, volumeMl) {
+  const list = Array.isArray(variants) ? variants : [];
+  const ml = Math.max(0, Math.round(Number(volumeMl) || 0));
   if (ml > 0) {
-    const exact = variants.find(v =>
-      Math.round(Number(v.volumeMl) || 0) === ml && Number(v.tare) > 0);
-    if (exact) return exact;
+    let best = null, bestDiff = Infinity;
+    for (const v of list) {
+      const vMl = tareVolumeMl(v.volumeMl);
+      if (!(vMl > 0) || !(Number(v.tare) > 0)) continue;
+      const diff = Math.abs(vMl - ml);
+      if (diff <= TARE_VOLUME_TOLERANCE_ML && diff < bestDiff) {
+        best = v;
+        bestDiff = diff;
+      }
+    }
+    if (best) return best;
   }
-  return variants.find(v => !(Number(v.volumeMl) > 0) && Number(v.tare) > 0) || null;
+  return list.find(v => !(tareVolumeMl(v.volumeMl) > 0) && Number(v.tare) > 0) || null;
+}
+
+function invTareVariant(item, volumeMl) {
+  return pickTareVariant(item && item.tareVariants, volumeMl);
 }
 
 /** Итог записи инвентаризации: с партиями — сумма партий, иначе как раньше. */
@@ -2989,7 +3021,7 @@ function invRecordTotal(item, r) {
       const ml = p.volumeL > 0 ? Math.round(Number(p.volumeL) * 1000)
         : (item.bottleL > 0 ? Math.round(item.bottleL * 1000) : (item.volume || 0));
       if (p.weight !== null && p.weight !== undefined) {
-        const tv = invTareVariant(item, p.volumeL);
+        const tv = invTareVariant(item, ml);
         if (tv && tv.tare > 0 && tv.density > 0) {
           total += Math.max(0, (Number(p.weight) - tv.tare) / tv.density);
         }
@@ -3001,7 +3033,10 @@ function invRecordTotal(item, r) {
   }
   const v = r.volumeL !== null && r.volumeL !== undefined && r.volumeL !== ''
     ? Number(r.volumeL) * 1000 : null;
-  return invTotal(item, r.full || 0, r.openMl ?? null, r.weight ?? null, v);
+  const tv = v !== null ? invTareVariant(item, v) : null;
+  return invTotal(item, r.full || 0, r.openMl ?? null, r.weight ?? null, v,
+    tv && tv.tare > 0 ? tv.tare : item.tare,
+    tv && tv.density > 0 ? tv.density : item.density);
 }
 
 /** «0.7×1; 0.5×1» для истории/очереди из массива parties. */
@@ -3451,18 +3486,23 @@ function screenInvCount(item, prefill = null) {
   // Список объёмов — ТОЛЬКО из данных: объём из Описи + все конкретные
   // объёмы активных строк «Тары». Никакого захардкоженного 1/0,7/0,5/0,2.
   const ownVolumes = [];
-  if (!isPiece && item.bottleL > 0) ownVolumes.push(Math.round(Number(item.bottleL) * 1000));
-  if (!isPiece && item.unit !== 'г' && item.volume > 0) ownVolumes.push(Math.round(Number(item.volume)));
+  if (!isPiece && item.bottleL > 0) ownVolumes.push(tareVolumeMl(item.bottleL));
+  if (!isPiece && item.unit !== 'г' && item.volume > 0) ownVolumes.push(tareVolumeMl(item.volume));
   const tareVolumes = Array.isArray(item.tareVolumes) ? item.tareVolumes : [];
-  const allVolumeMl = Array.from(new Set(ownVolumes.concat(tareVolumes)
-    .map(v => Math.round(Number(v)))
-    .filter(v => v > 0))).sort((a, b) => b - a);
+  // Дубли по объёму склеиваем с допуском: 750 и 749,9 — один объём.
+  const allVolumeMl = [];
+  ownVolumes.concat(tareVolumes).map(tareVolumeMl).filter(v => v > 0).forEach(v => {
+    if (!allVolumeMl.some(x => Math.abs(x - v) <= TARE_VOLUME_TOLERANCE_ML)) allVolumeMl.push(v);
+  });
+  allVolumeMl.sort((a, b) => b - a);
+  // Есть ли у позиции своя строка «Тары» на конкретный объём (не通用).
+  const hasSpecificTare = tareVariants.some(v => tareVolumeMl(v.volumeMl) > 0);
   let defaultL = item.bottleL > 0 ? Number(item.bottleL)
     : (item.volume > 0 ? Math.round((item.volume / 1000) * 1000) / 1000 : 0);
   // Объём из Описи мог не попасть в список (например, там только 1 л и 0,75):
   // выбираем самый большой из фактических, чтобы расчёт был валиден сразу.
   if (allVolumeMl.length &&
-      (defaultL <= 0 || !allVolumeMl.some(v => Math.abs(v / 1000 - defaultL) < 1e-9))) {
+      (defaultL <= 0 || !allVolumeMl.some(v => Math.abs(v - defaultL * 1000) <= TARE_VOLUME_TOLERANCE_ML))) {
     defaultL = allVolumeMl[0] / 1000;
   }
   // Штуки и «объём не применяется» — без переключателя. Если объёмов нет
@@ -3479,10 +3519,10 @@ function screenInvCount(item, prefill = null) {
     }
     return (v && v.densitySource) || 'справочная';
   }
-  /** «0,7 л» у точной строки, «любой объём» у通用-строки. */
+  /** «0,7 л» у точной строки; у通用-строки — «тара по умолчанию». */
   function appliedVolumeText(v) {
-    const ml = v ? numOr0(v.volumeMl) : 0;
-    return ml > 0 ? `${volumeText(ml / 1000)} ${volumeUnit}` : 'любой объём';
+    const ml = v ? tareVolumeMl(v.volumeMl) : 0;
+    return ml > 0 ? `${volumeText(ml / 1000)} ${volumeUnit}` : 'тара по умолчанию';
   }
   const modes = [];
   if (!isPiece) {
@@ -3505,18 +3545,13 @@ function screenInvCount(item, prefill = null) {
   /** Объём, по которому выбираем тару: 0 —通用-строка. */
   function selectedVolumeMl() {
     if (!volumeAllowed || state.volumeL === null || !(state.volumeL > 0)) return 0;
-    return Math.round(Number(state.volumeL) * 1000);
+    return tareVolumeMl(state.volumeL);
   }
-  /** Точный объём →通用-строка; null — данных о таре для объёма нет. */
+  /** Точный объём (±5 мл) →通用-строка; null — данных о таре для объёма нет. */
   function tareNowFor(volumeL) {
     const ml = volumeAllowed && volumeL !== null && Number(volumeL) > 0
-      ? Math.round(Number(volumeL) * 1000) : 0;
-    if (ml > 0) {
-      const exact = tareVariants.find(v =>
-        Math.round(Number(v.volumeMl) || 0) === ml && numOr0(v.tare) > 0);
-      if (exact) return exact;
-    }
-    return tareVariants.find(v => !(Number(v.volumeMl) > 0) && numOr0(v.tare) > 0) || null;
+      ? tareVolumeMl(volumeL) : 0;
+    return pickTareVariant(tareVariants, ml);
   }
   function tareValuesFor(volumeL) {
     const v = tareNowFor(volumeL);
@@ -3771,7 +3806,7 @@ function screenInvCount(item, prefill = null) {
     volBox.classList.remove('hidden');
     const shown = volumeOptions();
     const chips = shown.map(v => h('button', {
-      class: 'chip' + (state.volumeL !== null && Math.abs(state.volumeL - v / 1000) < 1e-9 ? ' on' : ''),
+      class: 'chip' + (state.volumeL !== null && Math.abs(v - state.volumeL * 1000) <= TARE_VOLUME_TOLERANCE_ML ? ' on' : ''),
       onclick: () => { state.volumeL = v / 1000; drawVolume(); drawFields(); update(); },
     }, `${volumeText(v / 1000)} ${volumeUnit}`));
     if (all.length > shown.length) {
@@ -3803,6 +3838,21 @@ function screenInvCount(item, prefill = null) {
   const weightInfo = h('p', { class: 'muted inv-weight-info' });
   const weightHint = h('p', { class: 'hint left inv-weight-hint' });
   const densityHint = h('p', { class: 'hint left inv-weight-hint' });
+  /** «Для 0,75 л своей строки нет — тара по умолчанию 430 г». */
+  const defaultTareHint = h('p', { class: 'hint left inv-default-tare' });
+  function drawDefaultTareHint() {
+    const t = tareValues();
+    const ml = selectedVolumeMl();
+    const fallback = t.variant && !(tareVolumeMl(t.variant.volumeMl) > 0);
+    if (!hasSpecificTare || !fallback || !(t.tare > 0) || !(ml > 0)) {
+      defaultTareHint.textContent = '';
+      defaultTareHint.classList.add('hidden');
+      return;
+    }
+    defaultTareHint.textContent = `Для ${volumeText(ml / 1000)} ${volumeUnit} своей строки в «Таре» нет — ` +
+      `применена тара по умолчанию: ${fmtNum(t.tare)} г (строка с пустым объёмом).`;
+    defaultTareHint.classList.remove('hidden');
+  }
   function drawWeightInfo() {
     if (state.mode !== 'weight') return;
     const t = tareValues();
@@ -3812,8 +3862,11 @@ function screenInvCount(item, prefill = null) {
     const dw = t.density < 0.8 || t.density > 1.4;
     // Ровно та прозрачность, которой не хватало: какая тара применена и
     // откуда плотность. «тара 430 г (0,7 л)».
-    const parts = [`тара ${fmtNum(t.tare)} г (${appliedVolumeText(t.variant)}) · ` +
-      `плотность ${densityText(t.density)} (${densitySourceText(t.variant)})`];
+    const volMl = t.variant ? tareVolumeMl(t.variant.volumeMl) : 0;
+    const tarePart = volMl > 0
+      ? `тара ${fmtNum(t.tare)} г (${appliedVolumeText(t.variant)})`
+      : `тара по умолчанию: ${fmtNum(t.tare)} г (в строке «Тары» объём не указан)`;
+    const parts = [`${tarePart} · плотность ${densityText(t.density)} (${densitySourceText(t.variant)})`];
     if (c.error) parts.push(c.error);
     if (dw) parts.push(`плотность ${densityText(t.density)} вне обычного диапазона 0,8–1,4 — проверьте лист «Тара»`);
     weightInfo.textContent = parts.join(' · ');
@@ -3873,7 +3926,7 @@ function screenInvCount(item, prefill = null) {
       kids.push(h('p', { class: 'label' }, 'Количество, шт'), stepper);
     } else if (state.mode === 'bottle') {
       if (modes.length > 1) kids.push(modeBox);
-      if (volumeAllowed) kids.push(volLabel, volBox, volHint);
+      if (volumeAllowed) kids.push(volLabel, volBox, volHint, defaultTareHint);
       if (byBottle()) kids.push(h('p', { class: 'label' }, 'Полных (закрытых)'), stepper);
       if (canWeighOpenNow()) kids.push(subModeBox);
       kids.push(openLabel, openInput);
@@ -3885,7 +3938,7 @@ function screenInvCount(item, prefill = null) {
     } else {
       // Объём в режиме веса тоже выбирается: у 0,5 / 0,7 / 1,0 своя тара.
       kids.push(modeBox);
-      if (volumeAllowed) kids.push(volLabel, volBox, volHint);
+      if (volumeAllowed) kids.push(volLabel, volBox, volHint, defaultTareHint);
       const t = tareValues();
       weightInput.disabled = !(t.tare > 0 && t.density > 0);
       weightInput.placeholder = weightInput.disabled ? '—' : '0';
@@ -3897,6 +3950,10 @@ function screenInvCount(item, prefill = null) {
         densityHint.textContent = t.warn ||
           'Плотность не задана — впишите «плотность_вручную» или заполните объём, вес полной и вес пустой в лист «Тара».';
         kids.push(densityHint);
+      } else if (t.warn) {
+        // Плотность есть, но данные стоит проверить (например, перепутаны C и F).
+        densityHint.textContent = t.warn;
+        kids.push(densityHint);
       }
       if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
     }
@@ -3905,6 +3962,7 @@ function screenInvCount(item, prefill = null) {
     drawSubMode();
     drawOpenLabel();
     drawVolume();
+    drawDefaultTareHint();
     drawWeightInfo();
     drawParties();
   }

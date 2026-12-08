@@ -498,6 +498,111 @@ test('通用-строка (пустой объём): вес по умолчан�
   assert.equal(r.total, 891, '(1240 − 402) / 0,94 = 891,49 → 891');
 });
 
+test('объём в «Таре»: 750, «0,75», «0.75», «750 мл», «0,75 л» — все 750 мл', () => {
+  const formats = [750, '750', ' 750 ', '0,75', '0.75', '750 мл', '0,75 л', ' 750 мл '];
+  formats.forEach(vol => {
+    state.ss = makeSs({
+      tareRows: [['Джин Монки 47', vol, 430, '', true, 1135]],
+    });
+    const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+    assert.equal(gin.tareVolumes.length, 1, 'один объём 750 для ' + JSON.stringify(vol));
+    assert.equal(gin.tareVolumes[0], 750, 'объём 750 для ' + JSON.stringify(vol));
+    assert.equal(gin.tareVariants.length, 1, 'одна строка для ' + JSON.stringify(vol));
+    assert.equal(gin.tareVariants[0].volumeMl, 750, 'volumeMl для ' + JSON.stringify(vol));
+    assert.equal(gin.tare, 430, 'тара для ' + JSON.stringify(vol));
+    assert.equal(gin.density, 0.94, 'ρ для ' + JSON.stringify(vol));
+    const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1135, volumeL: 0.75 }));
+    assert.equal(r.status, 'saved', 'сохранено для ' + JSON.stringify(vol));
+    assert.equal(r.total, 750, '(1135 − 430) / 0,94 = 750 для ' + JSON.stringify(vol));
+    assert.equal(lastCount()[19], 430, 'T «вес тары» для ' + JSON.stringify(vol));
+  });
+});
+
+test('допуск объёма ±5 мл: 749,9 и 745 — это 750; 744 — уже другой объём', () => {
+  const mk = vol => {
+    state.ss = makeSs({
+      tareRows: [['Джин Монки 47', vol, 430, '', true, 1135]],
+    });
+    return itemsOf().find(it => it.name === 'Джин Монки 47');
+  };
+  [749.9, 745].forEach(vol => {
+    const gin = mk(vol);
+    assert.equal(gin.tareVolumes.length, 1, 'один объём: ' + vol);
+    assert.equal(gin.tareVolumes[0], Math.round(vol), 'округлённый объём: ' + vol);
+    const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1135, volumeL: 0.75 }));
+    assert.equal(r.status, 'saved', 'сохранено при ' + vol);
+    assert.equal(lastCount()[19], 430, 'тара при ' + vol);
+  });
+  assert.equal(mk(744).tareVolumes[0], 744, '744 мл — отдельный объём');
+  const r744 = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 900, volumeL: 0.75 }));
+  assert.equal(r744.status, 'error', '744 мл не подходит к 750');
+  assert.match(r744.error, /нет данных о таре для 0,75 л/);
+});
+
+test('перепутаны C и F: 1170 и 489 — тара 489, ρ 0,908, вес 1170 → 750 мл', () => {
+  const invRows = INV_ROWS.concat([
+    ['Алкоголь', 'Крепкий', 'Джим Бим', 'мл', 1000, 0, 0, true, '', '', 1, false],
+  ]);
+  state.ss = makeSs({ invRows, tareRows: [
+    ['Джим Бим', 1000, 539, '', true, 1479],
+    ['Джим Бим', 750, 1170, '', true, 489],
+  ] });
+  const jim = itemsOf().find(it => it.name === 'Джим Бим');
+  const v750 = jim.tareVariants.find(v => v.volumeMl === 750);
+  assert.equal(v750.tare, 489, 'меньшее значение — пустая тара');
+  assert.equal(v750.density, 0.908, '(1170 − 489) / 750');
+  assert.equal(v750.densityFullG, 1170);
+  assert.equal(v750.densityEmptyG, 489);
+  assert.match(v750.densityWarn, /перепутаны местами/);
+  assert.match(v750.densityWarn, /поменяйте C и F/);
+  // 1 л не задет: своя строка 539 / 0,94.
+  assert.equal(jim.tareVariants.find(v => v.volumeMl === 1000).tare, 539);
+  const r = save(baseRec({ item: 'Джим Бим', full: 0, openMl: null, weight: 1170, volumeL: 0.75 }));
+  assert.equal(r.status, 'saved', 'вес 1170 г сохраняется');
+  assert.equal(r.total, 750, '(1170 − 489) / 0,908 = 750');
+  assert.equal(lastCount()[19], 489, 'T «вес тары» — 489, не 1170');
+  assert.equal(lastCount()[17], 0.908, 'R «плотность» — расчётная из переставленных весов');
+});
+
+test('название позиции: регистр, лишние пробелы и «ё» не мешают найти строку', () => {
+  state.ss = makeSs({
+    invRows: INV_ROWS.concat([
+      ['Алкоголь', 'Крепкий', 'Ликёр Тест', 'мл', 700, 0, 0, true, '', '', '', false],
+    ]),
+    tareRows: [['  ЛИКЕР   ТЕСТ ', 700, 402, 0.937, true]],
+  });
+  const item = itemsOf().find(it => it.name === 'Ликёр Тест');
+  assert.equal(item.tare, 402, 'строка найдена по нормализованному названию');
+  assert.equal(item.density, 0.937);
+  const r = save(baseRec({ item: 'Ликёр Тест', full: 0, openMl: null, weight: 1240, volumeL: 0.7 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(r.total, 894, '1240 г → 894 мл');
+});
+
+test('0,75 л: только строка 1 л и без通用 — вес выключен, чужую тару не берём', () => {
+  state.ss = makeSs({
+    tareRows: [['Джин Монки 47', 1000, 520, '', true, 1470]],
+  });
+  const gin = itemsOf().find(it => it.name === 'Джин Монки 47');
+  assert.equal(gin.tareVolumes[0], 1000);
+  assert.equal(gin.tare, 520, 'по умолчанию объём из Описи 0,7 не найден — 1 л');
+  // Выбрали 0,75 л: своей строки и通用 нет.
+  const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 900, volumeL: 0.75 }));
+  assert.equal(r.status, 'error');
+  assert.match(r.error, /нет данных о таре для 0,75 л/);
+  assert.equal(countRows().length, 0, 'чужая тара 1 л не применилась');
+});
+
+test('0,75 л:通用-строка подставляется, когда своей строки нет', () => {
+  state.ss = makeSs({
+    tareRows: [['Джин Монки 47', '', 400, 0.94, true]],
+  });
+  const r = save(baseRec({ item: 'Джин Монки 47', full: 0, openMl: null, weight: 1240, volumeL: 0.75 }));
+  assert.equal(r.status, 'saved');
+  assert.equal(lastCount()[19], 400, '通用-строка 400 г');
+  assert.equal(r.total, 894, '(1240 − 400) / 0,94 = 893,6 → 894');
+});
+
 test('партии: 0,7×1 + 0,5×1 = 1200 мл; разбивка в «Подсчёт»!V', () => {
   state.ss = makeSs();
   const r = save(baseRec({

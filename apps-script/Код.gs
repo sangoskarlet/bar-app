@@ -325,6 +325,50 @@ const DENSITY_CALC_MIN = 0.70;
 const DENSITY_CALC_MAX = 1.60;
 
 /**
+ * Допуск сравнения объёмов, мл. Владелец может вписать 750, 749,9 или 0,75 л:
+ * это один и тот же объём. Больше 5 мл — уже другой объём (0,5 и 0,51 л).
+ */
+const TARE_VOLUME_TOLERANCE_ML = 5;
+
+/**
+ * Объём из ячейки «Тара»!B → миллилитры.
+ *
+ * Владелец пишет объём как удобно: 750, «750», «750 мл», 0,75, «0,75»,
+ * «0.75», «0,75 л», «0.75 L». Всё это один объём 750 мл. Если число меньше
+ * 10 (или явно указана единица «л»), это литры — умножаем на 1000.
+ * Пустое/мусорное значение — 0, то есть通用-строка «любой объём».
+ */
+function tareVolumeMl_(v) {
+  const numMl = function (n) {
+    if (!isFinite(n) || !(n > 0)) return 0;
+    return Math.round(n < 10 ? n * 1000 : n);
+  };
+  if (typeof v === 'number') return numMl(v);
+  const s = str_(v).toLowerCase().replace(/\u00a0|\u202f/g, ' ');
+  if (!s) return 0;
+  const m = /(\d+(?:[.,]\d+)?)/.exec(s.replace(/\s+/g, ''));
+  if (!m) return 0;
+  const n = Number(m[1].replace(',', '.'));
+  if (!isFinite(n) || !(n > 0)) return 0;
+  // Единица — всё, что осталось от текста без цифр, точки, запятой и пробелов.
+  const unit = s.replace(/[\d.,\s]/g, '');
+  const liters = /^(л|литр\w*|l|lt|liter\w*)$/.test(unit);
+  return Math.round(liters || n < 10 ? n * 1000 : n);
+}
+
+/** Один ли это объём с точностью владельца (±5 мл). */
+function tareVolumeClose_(a, b) {
+  return Math.abs((Number(a) || 0) - (Number(b) || 0)) <= TARE_VOLUME_TOLERANCE_ML;
+}
+
+/** Объём уже есть в списке (с допуском) — второй раз не добавляем. */
+function tareVolumeAdd_(list, ml) {
+  if (!(ml > 0)) return;
+  if (list.some(function (v) { return tareVolumeClose_(v, ml); })) return;
+  list.push(ml);
+}
+
+/**
  * Справочная плотность по категории, г/мл. Порядок важен: «вино креплёное»
  * проверяется раньше «вина», «сироп» — раньше «сока».
  */
@@ -536,7 +580,7 @@ function tareMap_(ss) {
     const empty = num_(r[2]);
     const manual = numComma_(r[3]);
     const full = num_(r[5]);          // F «вес_полной_г»
-    const volume = Math.max(0, Math.round(numComma_(r[1]))); // B «объём_мл», 0 — любой
+    const volume = tareVolumeMl_(r[1]); // B «объём_мл»; 0 — любой
     const key = tareKey_(name);
     let a = out.get(key);
     if (!a) {
@@ -545,12 +589,12 @@ function tareMap_(ss) {
     }
     // Список объёмов для переключателя: все активные строки с конкретным B,
     // даже если вес ещё не заполнен. Пустой B (通用-строка) сюда не попадает.
-    if (volume > 0 && a.volumes.indexOf(volume) === -1) a.volumes.push(volume);
+    tareVolumeAdd_(a.volumes, volume);
     // Без веса пустой тары строка для режима веса бесполезна и не должна
     // занимать пару (позиция, объём): иначе пустая строка скрыла бы годную.
     if (!(empty > 0)) return;
     // Первая подходящая строка на пару (позиция, объём) — её и берём.
-    if (a.variants.some(v => v.volumeMl === volume)) {
+    if (a.variants.some(v => tareVolumeClose_(v.volumeMl, volume))) {
       dup.push(name + ' / ' + tareVolumeText_(volume));
       return;
     }
@@ -576,13 +620,29 @@ function tareVolumeText_(ml) {
   return String(Math.round((v / 1000) * 1000) / 1000).replace('.', ',') + ' л';
 }
 
+/** Предупреждение: у строки «Тары» перепутаны вес пустой и вес полной. */
+function tareSwapWarn_(ml) {
+  return 'вес пустой и вес полной тары перепутаны местами' +
+    (Number(ml) > 0 ? ' для ' + tareVolumeText_(ml) : '') +
+    ': в «вес_пустой_г» число больше, чем в «вес_полной_г». ' +
+    'Считаю меньшее значение пустой тарой; поменяйте C и F местами в листе «' +
+    SHEETS.tare + '»';
+}
+
 /** Одна строка «Тары» → вариант тары. Плотность ещё не решена: нужен item. */
 function tareVariant_(volume, empty, full, manual) {
+  // Вес полной бутылки не может быть меньше пустой. Если владелец вписал
+  // столбцы наоборот (C — полная, F — пустая), это видно сразу. Данные
+  // владельца не правим: считаем меньшее значение пустой тарой и предупреждаем.
+  const swapped = empty > 0 && full > 0 && empty > full ? 1 : 0;
+  const emptyG = swapped ? full : empty;
+  const fullG = swapped ? empty : full;
   const v = {
     volumeMl: volume || 0,
-    emptyG: Math.round(empty * 10) / 10,
-    fullG: Math.round(full * 10) / 10,
+    emptyG: Math.round(emptyG * 10) / 10,
+    fullG: Math.round(fullG * 10) / 10,
     manual: manual > 0 ? Math.round(manual * 1000) / 1000 : 0,
+    swapWarn: swapped ? tareSwapWarn_(volume) : '',
     calcDensity: 0,
     calcFullG: 0,
     calcEmptyG: 0,
@@ -592,12 +652,12 @@ function tareVariant_(volume, empty, full, manual) {
   // Расчётная плотность: (полная − пустая) / объём, где объём в мл, — это
   // сразу г/мл: (1058 − 402) / 700 = 0,937. Нужны все три числа. Для
   // «любого объёма» (B пуст) расчёт невозможен — остаётся ручная/справочная.
-  if (empty > 0 && full > 0 && volume > 0) {
-    const d = (full - empty) / volume;
+  if (emptyG > 0 && fullG > 0 && volume > 0) {
+    const d = (fullG - emptyG) / volume;
     if (d >= DENSITY_CALC_MIN && d <= DENSITY_CALC_MAX) {
       v.calcDensity = Math.round(d * 1000) / 1000;
-      v.calcFullG = Math.round(full * 10) / 10;
-      v.calcEmptyG = Math.round(empty * 10) / 10;
+      v.calcFullG = Math.round(fullG * 10) / 10;
+      v.calcEmptyG = Math.round(emptyG * 10) / 10;
       v.calcVolumeMl = volume;
     } else {
       v.bad = 1;
@@ -615,6 +675,7 @@ function tareVariantResolve_(v, item) {
   const base = {
     volumeMl: v.volumeMl,
     tare: v.emptyG,
+    swapWarn: v.swapWarn || '',
     density: 0,
     densitySource: '',
     densityFullG: 0,
@@ -622,7 +683,11 @@ function tareVariantResolve_(v, item) {
     densityVolumeMl: 0,
     densityWarn: '',
   };
-  if (v.manual > 0) return Object.assign(base, { density: v.manual, densitySource: 'ручная' });
+  if (v.manual > 0) {
+    return Object.assign(base, {
+      density: v.manual, densitySource: 'ручная', densityWarn: v.swapWarn || '',
+    });
+  }
   if (v.calcDensity > 0) {
     return Object.assign(base, {
       density: v.calcDensity,
@@ -630,29 +695,43 @@ function tareVariantResolve_(v, item) {
       densityFullG: v.calcFullG,
       densityEmptyG: v.calcEmptyG,
       densityVolumeMl: v.calcVolumeMl,
+      densityWarn: v.swapWarn || '',
     });
   }
   if (v.bad > 0) {
     return Object.assign(base, {
-      densityWarn: 'плотность вне разумных пределов 0,70–1,60 г/мл — проверьте веса в листе «' +
+      densityWarn: (v.swapWarn ? v.swapWarn + ' ' : '') +
+        'плотность вне разумных пределов 0,70–1,60 г/мл — проверьте веса в листе «' +
         SHEETS.tare + '»: не перепутаны ли объём, вес полной и вес пустой',
     });
   }
   const ref = refDensity_(item);
-  if (ref > 0) return Object.assign(base, { density: ref, densitySource: 'справочная' });
-  return base;
+  if (ref > 0) {
+    return Object.assign(base, {
+      density: ref, densitySource: 'справочная', densityWarn: v.swapWarn || '',
+    });
+  }
+  return Object.assign(base, { densityWarn: v.swapWarn || '' });
 }
 
 /**
- * Выбор варианта: точный объём →通用-строка → нет данных.
+ * Выбор варианта: точный объём (±5 мл) →通用-строка → нет данных.
  * «Подходящая» — строка с весом пустой тары: без него режим веса не работает.
- * Если строк несколько (дубль), берём первую.
+ * Если строк несколько (дубль), берём ближайшую по объёму, затем первую.
  */
 function tareVariantFor_(variants, volumeMl) {
   const ml = Math.max(0, Math.round(Number(volumeMl) || 0));
   if (ml > 0) {
-    const exact = variants.find(v => v.volumeMl === ml && v.tare > 0);
-    if (exact) return exact;
+    let best = null, bestDiff = Infinity;
+    variants.forEach(function (v) {
+      if (!(v.volumeMl > 0) || !(v.tare > 0)) return;
+      const diff = Math.abs(v.volumeMl - ml);
+      if (diff <= TARE_VOLUME_TOLERANCE_ML && diff < bestDiff) {
+        best = v;
+        bestDiff = diff;
+      }
+    });
+    if (best) return best;
   }
   return variants.find(v => !(v.volumeMl > 0) && v.tare > 0) || null;
 }
@@ -775,7 +854,7 @@ function inventoryItems_(ss) {
       // для обратной совместимости берём самый большой фактический объём.
       const tareEntry = tare.get(tareKey_(item.name));
       if (tareEntry && tareEntry.volumes.length &&
-          (defaultMl <= 0 || tareEntry.volumes.indexOf(defaultMl) === -1)) {
+          (defaultMl <= 0 || !tareEntry.volumes.some(v => tareVolumeClose_(v, defaultMl)))) {
         defaultMl = tareEntry.volumes[0];
       }
       const t = tareFor_(item, tare, defaultMl);

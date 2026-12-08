@@ -3500,8 +3500,10 @@ function screenInvCount(item, prefill = null) {
       return;
     }
     const volumeMl = byBottle() ? Math.round(state.volumeL * 1000) : null;
-    const t = invTotal(item, full, state.openMode === 'ml' ? open : null,
+    let t = invTotal(item, full, state.openMode === 'ml' ? open : null,
       state.openMode === 'openWeight' ? open : null, volumeMl);
+    // Остаток по весу — до целых мл: ровно так же округлит сервер в «Итого».
+    if (state.openMode === 'openWeight' && open !== null) t = Math.round(t);
     // Вторая строка — как посчитано: «2 × 0,7 л + 150 мл».
     const add = [];
     if (byBottle()) {

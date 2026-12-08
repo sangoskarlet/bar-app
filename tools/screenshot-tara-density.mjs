@@ -3,9 +3,12 @@
 //
 //  Поднимает демо-сервер и настоящий Chrome в headless-режиме (375×812),
 //  проходит путь бармена и проверяет ровно то, что просил владелец:
-//    * на экране «По весу» видно, откуда плотность:
-//      «Тара 402 г · плотность 0,937 (расчётная: 1058 − 402 на 700 мл)»;
+//    * на экране «По весу» видно, какая тара и откуда плотность:
+//      «тара 402 г (0,7 л) · плотность 0,937 (расчётная: 1058 − 402 на 700 мл)»;
 //    * 1240 г при таре 402 г и ρ 0,937 → 894 мл;
+//    * переключение объёма на 0,5 л подставляет тару 380 г и ρ 0,94;
+//    * 通用-строка (пустой объём) работает, если точного объёма нет;
+//    * нет строки для объёма — поле веса выключено, подсказка про 0,7 л;
 //    * если веса перепутаны (F = 2800), плотность не применяется,
 //      поле веса выключено и показано предупреждение, а не 3,4 г/мл.
 //
@@ -223,11 +226,23 @@ async function main() {
     await setValue('.screen .inv-weight', '1240');
     s = await readScreen();
     const line = norm(s.weightInfo);
-    assert(line.includes('Тара 402 г'), 'тара в строке: ' + line);
+    assert(line.includes('тара 402 г (0,7 л)'), 'тара и объём в строке: ' + line);
     assert(line.includes('плотность 0,937'), 'плотность 0,937 в строке: ' + line);
     assert(line.includes('(расчётная: 1058 − 402 на 700 мл)'), 'источник и формула в строке: ' + line);
     assert(norm(s.total).includes('894'), '1240 г → 894 мл: ' + norm(s.total));
     await shot('04-app-weight-calc.png');
+
+    // Переключили объём на 0,5 л — тара и плотность сразу другие.
+    await clickByText('.screen .inv-volume .chip', '0,5 л');
+    s = await readScreen();
+    assert(norm(s.weightInfo).includes('тара 380 г (0,5 л)'), 'тара 0,5 л: ' + norm(s.weightInfo));
+    assert(norm(s.weightInfo).includes('плотность 0,94'), 'ρ 0,5 л: ' + norm(s.weightInfo));
+    // 1240 г при таре 380 и ρ 0,94 → 915 мл (было 894 при 0,7 л).
+    assert(norm(s.total).includes('915'), '0,5 л: 1240 г → 915 мл: ' + norm(s.total));
+    // Возвращаем 0,7 л, чтобы подпись на снимке была про 700 мл.
+    await clickByText('.screen .inv-volume .chip', '0,7 л');
+    s = await readScreen();
+    assert(norm(s.weightInfo).includes('тара 402 г (0,7 л)'), 'обратно 0,7 л: ' + norm(s.weightInfo));
 
     // ---- 2. Ручная D перекрывает расчёт: у «Джин Монки 47» D = 0,937
     await clickByText('.screen .back', '');
@@ -244,7 +259,44 @@ async function main() {
     s = await readScreen();
     assert(norm(s.weightInfo).includes('(ручная)'), 'ручная плотность подписана: ' + norm(s.weightInfo));
 
-    // ---- 3. F пуста, C есть → справочная: «Вино Розовое Прованс», тара 380 г
+    // ---- 3. 通用-строка (пустой объём): тара 430 г для любого объёма
+    await clickByText('.screen .back', '');
+    await waitFor('document.querySelector(".screen input.search")', 15000, 'поиск инвентаризации');
+    await setValue('.screen input.search', 'виски общий');
+    await waitFor('[...document.querySelectorAll(".screen .row")].some(r => r.textContent.includes("Виски Общий"))',
+      15000, 'результат «Виски Общий»');
+    await clickByText('.screen .row', 'Виски Общий');
+    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Виски Общий")',
+      15000, 'карточка «Виски Общий»');
+    await clickByText('.screen .chip', 'По весу');
+    await waitFor('document.querySelector(".screen .inv-weight")', 15000, 'поле веса');
+    s = await readScreen();
+    assert(norm(s.weightInfo).includes('тара 430 г (любой объём)'), '通用-строка в подписи: ' + norm(s.weightInfo));
+    await clickByText('.screen .inv-volume .chip', '1 л');
+    s = await readScreen();
+    assert(norm(s.weightInfo).includes('тара 430 г (любой объём)'), '通用-строка и для 1 л: ' + norm(s.weightInfo));
+
+    // ---- 4. Нет строки для 0,7 л: режим веса выключен, подсказка про объём
+    await clickByText('.screen .back', '');
+    await waitFor('document.querySelector(".screen input.search")', 15000, 'поиск инвентаризации');
+    await setValue('.screen input.search', 'виски только 0,5');
+    await waitFor('[...document.querySelectorAll(".screen .row")].some(r => r.textContent.includes("Виски Только"))',
+      15000, 'результат «Виски Только 0,5»');
+    await clickByText('.screen .row', 'Виски Только');
+    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Виски Только")',
+      15000, 'карточка «Виски Только 0,5»');
+    await clickByText('.screen .chip', 'По весу');
+    await waitFor('document.querySelector(".screen .inv-weight")', 15000, 'поле веса');
+    s = await readScreen();
+    assert(s.weightDisabled, 'для 0,7 л поле веса выключено');
+    assert(norm(s.hint).includes('нет данных о таре для 0,7 л'), 'подсказка про 0,7 л: ' + norm(s.hint));
+    // Выбрали 0,5 л — появилась строка 380 г, поле включилось.
+    await clickByText('.screen .inv-volume .chip', '0,5 л');
+    s = await readScreen();
+    assert(!s.weightDisabled, 'для 0,5 л поле веса активно');
+    assert(norm(s.weightInfo).includes('тара 380 г (0,5 л)'), 'тара 0,5 л: ' + norm(s.weightInfo));
+
+    // ---- 5. F пуста, C есть → справочная: «Вино Розовое Прованс», тара 380 г
     await clickByText('.screen .back', '');
     await waitFor('document.querySelector(".screen input.search")', 15000, 'поиск инвентаризации');
     await setValue('.screen input.search', 'вино розовое');

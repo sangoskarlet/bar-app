@@ -433,7 +433,7 @@ function demoInventory() {
         { volumeMl: 1000, tare: 520, fullG: 1470 },
       ] },
     // Реальный кейс: в «Таре» только 1 л и 0,75 — ровно две кнопки, без 0,2.
-    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Виски Два Объёма', unit: 'мл', volume: 1000, bottleL: 1, noVolume: false,
+    { category: 'Алкоголь', kind: 'Крепкий алкоголь', name: 'Джим Бим', unit: 'мл', volume: 1000, bottleL: 1, noVolume: false,
       tareVariants: [
         { volumeMl: 1000, tare: 520, fullG: 1470 }, // 0,95
         { volumeMl: 750, tare: 430, fullG: 1135 },  // 0,94

@@ -1,19 +1,19 @@
 // =====================================================================
-//  ТЕСТЫ ПРАВИЛ ЛИСТА «ТАРА»: ОБЪЁМ И ВЕС ПУСТОЙ ТАРЫ
+//  ТЕСТЫ ЛИСТА «ТАРА»: ТОЛЬКО НАЗВАНИЯ
 //
 //  Проверяет tools/tara-seed.mjs без браузера и без Google:
-//  объём из Описи, объём из названия, однозначная категория;
-//  НИЧЕГО НЕ УГАДЫВАЕТСЯ: где тип тары не определён — вес пустой;
-//  игристое/шампанское нарочно без веса (толстая бутылка);
-//  каждая строка с весом помечена «справочно», активна и без плотности.
+//    * по строке на каждую позицию Описи, порядок как в Описи;
+//    * заполнены только «позиция» и «активен»;
+//    * объём, вес пустой тары и плотность — пустые (их не выдумываем);
+//    * шапка ровно из пяти колонок схемы #24, без «источника»;
+//    * пустой справочник не падает.
 //
 //  Запуск: node tools/test-tara-seed.mjs
 // =====================================================================
 
 import assert from 'node:assert/strict';
 import {
-  TARE_HEADERS, tareRow, tareVolume, tareFamily, volumeFromName,
-  buildTareRows, tareSheetValues, summarise,
+  TARE_HEADERS, TARE_ACTIVE, buildTareRows, tareSheetValues, summarise, inventoryItems,
 } from './tara-seed.mjs';
 
 const results = [];
@@ -22,119 +22,61 @@ function test(name, fn) {
   catch (e) { results.push(['FAIL', name + ' — ' + (e && e.message || e)]); }
 }
 
-const item = (o) => Object.assign({ category: '', kind: '', name: '', unit: 'мл', volume: 0 }, o);
+const item = (name, category = 'Алкоголь') => ({ name, category, kind: 'Виски', unit: 'мл', volume: 700 });
 
-test('объём из Описи: 700 мл у виски', () => {
-  const it = item({ category: 'Алкоголь', kind: 'Виски', name: 'Виски Дюарс 15 лет Монарх', volume: 700 });
-  assert.equal(tareVolume(it).ml, 700);
-  assert.equal(tareVolume(it).from, 'опись');
+test('шапка — ровно пять колонок схемы #24, без «источника»', () => {
+  assert.deepEqual(TARE_HEADERS, ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен']);
+  assert.equal(TARE_HEADERS.length, 5);
+  assert.equal(TARE_HEADERS.includes('источник'), false);
 });
 
-test('объём из названия: 0,5 / 0,33 / 0.,33 / 1 л / 973мл', () => {
-  assert.equal(volumeFromName('Мюнхов Лагер 0,5'), 500);
-  assert.equal(volumeFromName('Ла Траппе Блонд бут 0.,33'), 330);
-  assert.equal(volumeFromName('Вода 1 л'), 1000);
-  assert.equal(volumeFromName('Молоко БАР 1уп-973мл'), 973);
-  assert.equal(volumeFromName('Циндао 0,64'), 640);
-});
-
-test('годы и граммы объёмом не считаются', () => {
-  assert.equal(volumeFromName('Виски Дюарс 15 лет Монарх'), 0);
-  assert.equal(volumeFromName('Виски Касл Камус 12лет'), 0);
-  assert.equal(volumeFromName('Лед заказной 124гр'), 0);
-  assert.equal(volumeFromName('Сертификат 10000'), 0);
-  assert.equal(volumeFromName('Заказ на 15 литров'), 15000);
-});
-
-test('категория вино → 750 и вес 400 справочно', () => {
-  const it = item({ category: 'Вино', kind: 'Красное', name: 'Саперави кр.сух' });
-  const r = tareRow(it);
-  assert.equal(r.volume, 750);
-  assert.equal(r.grams, 400);
-  assert.equal(r.source, 'справочно');
-});
-
-test('игристое и шампанское — объём 750, но вес пустой (толстая бутылка)', () => {
-  for (const kind of ['Игристое', 'Розовое']) {
-    const r = tareRow(item({ category: 'Вино', kind, name: 'Шампань Моэт и Шандон Розе Империаль игр.роз' }));
-    assert.equal(r.volume, 750);
-    assert.equal(r.grams, '');
-    assert.equal(r.source, '');
-  }
-  assert.equal(tareFamily({ category: 'Вино', kind: 'Игристое', name: 'Просекко' }), 'wine_sparkling');
-});
-
-test('крепкое 0,7 → 430; 1,0 → 520; 0,5 → 380; 0,2 — веса нет', () => {
-  assert.equal(tareRow(item({ category: 'Алкоголь', kind: 'Виски', name: 'Джек Дэниелс', volume: 700 })).grams, 430);
-  assert.equal(tareRow(item({ category: 'Алкоголь', kind: 'Аперитивы и биттеры', name: 'Мартини Бьянко', volume: 1000 })).grams, 520);
-  assert.equal(tareRow(item({ category: 'Алкоголь', kind: 'Водка и настойки', name: 'Финляндия', volume: 500 })).grams, 380);
-  assert.equal(tareRow(item({ category: 'Алкоголь', kind: 'Аперитивы и биттеры', name: 'Ангостура', volume: 200 })).grams, '');
-});
-
-test('пиво 0,5 → 200, 0,33 → 170, 0,64 — веса нет', () => {
-  assert.equal(tareRow(item({ category: 'Пиво и сидр', kind: 'Бутылочное', name: 'Мюнхов Лагер 0,5', unit: 'шт' })).grams, 200);
-  assert.equal(tareRow(item({ category: 'Пиво и сидр', kind: 'Бутылочное', name: 'Ла Траппе Блонд бут 0.,33', unit: 'шт' })).grams, 170);
-  assert.equal(tareRow(item({ category: 'Пиво и сидр', kind: 'Бутылочное', name: 'Циндао 0,64', unit: 'шт' })).grams, '');
-});
-
-test('разливное пиво — кег, а не бутылка: объёма и веса нет', () => {
-  const r = tareRow(item({ category: 'Пиво и сидр', kind: 'Разливное', name: 'Шпатен Мюнхен св' }));
-  assert.equal(r.volume, '');
-  assert.equal(r.grams, '');
-  assert.equal(r.family, '');
-});
-
-test('ПФ и продукты: объёма нет — вес не выдумываем', () => {
-  for (const it of [
-    item({ category: 'Заготовки (ПФ)', kind: 'Батчи коктейлей', name: 'Негрони ПФ' }),
-    item({ category: 'Продукты', kind: 'Фрукты, ягоды, зелень', name: 'Мята', unit: 'г' }),
-    item({ category: 'Gift-shop', kind: 'Книги', name: 'Книга "Эрмитаж"', unit: 'шт' }),
-  ]) {
-    const r = tareRow(it);
-    assert.equal(r.volume, '');
-    assert.equal(r.grams, '');
-    assert.equal(r.source, '');
-  }
-});
-
-test('строка листа: 6 колонок, «да», плотность пустая', () => {
-  assert.deepEqual(TARE_HEADERS, ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен', 'источник']);
-  const [row] = tareSheetValues([tareRow(item({ category: 'Вино', kind: 'Белое', name: 'Рислинг', volume: 750 }))]);
-  assert.deepEqual(row, ['Рислинг', 750, 400, '', 'да', 'справочно']);
-  assert.equal(row.length, TARE_HEADERS.length);
-});
-
-test('вес только со пометкой «справочно», без веса — источник пустой', () => {
-  const rows = [
-    tareRow(item({ category: 'Вино', kind: 'Белое', name: 'Рислинг', volume: 750 })),
-    tareRow(item({ category: 'Заготовки (ПФ)', kind: 'Батчи коктейлей', name: 'Негрони ПФ' })),
-  ];
-  assert.equal(rows[0].source, 'справочно');
-  assert.equal(rows[1].source, '');
-  assert.ok(rows.every(r => r.density === ''), 'плотность_вручную должна быть пустой');
-  assert.ok(rows.every(r => r.active === 'да'), 'активен должен быть «да»');
-});
-
-test('сводка на маленьком справочнике', () => {
-  const cfg = { inventory: { items: [
-    item({ category: 'Вино', kind: 'Белое', name: 'Рислинг', volume: 750 }),
-    item({ category: 'Алкоголь', kind: 'Джин', name: 'Бомбей Сапфир', volume: 700 }),
-    item({ category: 'Заготовки (ПФ)', kind: 'Батчи коктейлей', name: 'Негрони ПФ' }),
-  ] } };
+test('по строке на каждую позицию, порядок как в Описи', () => {
+  const cfg = { inventory: { items: [item('Виски Дюарс', 'Алкоголь'), item('Саперави', 'Вино'), item('Мята', 'Продукты')] } };
   const rows = buildTareRows(cfg);
-  const s = summarise(rows);
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map(r => r.name), ['Виски Дюарс', 'Саперави', 'Мята']);
+});
+
+test('заполнены только позиция и «активен», остальное пусто', () => {
+  const values = tareSheetValues(buildTareRows({ inventory: { items: [item('Виски Дюарс')] } }));
+  assert.deepEqual(values, [['Виски Дюарс', '', '', '', 'да']]);
+  assert.equal(TARE_ACTIVE, 'да');
+});
+
+test('объём и вес НЕ подставляются, даже если они есть в Описи', () => {
+  // В Описи у виски объём 700 мл и мог бы быть вес тары — в «Тару» это не идёт.
+  const cfg = { inventory: { items: [{ name: 'Виски Дюарс', category: 'Алкоголь', kind: 'Виски', unit: 'мл', volume: 700, tare: 430, density: 0.945 }] } };
+  const [row] = tareSheetValues(buildTareRows(cfg));
+  assert.equal(row[1], '');
+  assert.equal(row[2], '');
+  assert.equal(row[3], '');
+});
+
+test('названия с кавычками, запятыми и «ё» не меняются', () => {
+  const names = ['Вино «Розовое», 0.75', 'Книга "Эрмитаж"', 'Ёжевичный инфьюз ПФ'];
+  const rows = tareSheetValues(buildTareRows({ inventory: { items: names.map(n => item(n)) } }));
+  assert.deepEqual(rows.map(r => r[0]), names);
+});
+
+test('сводка по категориям', () => {
+  const cfg = { inventory: { items: [item('A', 'Алкоголь'), item('B', 'Алкоголь'), item('C', 'Вино')] } };
+  const s = summarise(buildTareRows(cfg));
   assert.equal(s.rows, 3);
-  assert.equal(s.withWeight, 2);
-  assert.equal(s.withVolume, 2);
-  assert.equal(s.withoutVolume, 1);
-  assert.equal(s.volume['750'], 1);
-  assert.equal(s.volume['700'], 1);
-  assert.equal(s.volume.none, 1);
+  assert.deepEqual(s.byCategory, { 'Алкоголь': 2, 'Вино': 1 });
 });
 
 test('пустой справочник не падает', () => {
+  assert.deepEqual(inventoryItems({}), []);
   assert.deepEqual(buildTareRows({}), []);
+  assert.deepEqual(tareSheetValues([]), []);
   assert.equal(summarise([]).rows, 0);
+});
+
+test('позиции без названия отсекаются (их не бывает в config, но и падать не должны)', () => {
+  const rows = buildTareRows({
+    inventory: { items: [{ name: '', category: 'Прочее' }, { name: 'Мята', category: 'Продукты' }] },
+  });
+  assert.deepEqual(tareSheetValues(rows), [['Мята', '', '', '', 'да']]);
 });
 
 const failed = results.filter(r => r[0] === 'FAIL');

@@ -237,7 +237,7 @@ async function main() {
     await openInventory();
 
     // ---- 1. Две партии: 0,7×1 + 0,5×1 = 1 200 мл
-    await openItem('джин монки');
+    await openItem('бурбон расчётный');
     await setValue('.screen .inv-full', '1');
     await clickByText('.screen .inv-add-party', 'Добавить партию');
     let s = await readScreen();
@@ -278,8 +278,8 @@ async function main() {
     // Онлайн-отправка быстрая; проверяем и очередь, и отправленные.
     const q = JSON.parse(await queue());
     const se = JSON.parse(await sent());
-    const rec = (q.find(x => x.item === 'Джин Монки 47' && x.parties) ||
-      se.find(x => x.item === 'Джин Монки 47' && x.parties));
+    const rec = (q.find(x => x.item === 'Бурбон Расчётный' && x.parties) ||
+      se.find(x => x.item === 'Бурбон Расчётный' && x.parties));
     assert(rec, 'запись с parties есть в очереди или отправленных');
     assert(rec.parties.length === 2, 'в записи две партии: ' + JSON.stringify(rec.parties));
     assert(rec.parties[0].volumeL === 0.7 && rec.parties[1].volumeL === 0.5,

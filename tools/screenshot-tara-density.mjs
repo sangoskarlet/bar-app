@@ -272,9 +272,9 @@ async function main() {
     await waitFor('document.querySelector(".screen .inv-weight")', 15000, 'поле веса');
     s = await readScreen();
     assert(norm(s.weightInfo).includes('тара 430 г (любой объём)'), '通用-строка в подписи: ' + norm(s.weightInfo));
-    await clickByText('.screen .inv-volume .chip', '1 л');
-    s = await readScreen();
-    assert(norm(s.weightInfo).includes('тара 430 г (любой объём)'), '通用-строка и для 1 л: ' + norm(s.weightInfo));
+    // Объём один (0,7 из Описи) — кнопок нет,通用-строка не стала кнопкой.
+    assert(norm(s.body).includes('Объём: 0,7 л'), 'один объём подписан без кнопок: ' + norm(s.body).slice(0, 200));
+    assert(!norm(s.body).includes('любой объём л'), '通用 не превратилась в кнопку');
 
     // ---- 4. Нет строки для 0,7 л: режим веса выключен, подсказка про объём
     await clickByText('.screen .back', '');

@@ -537,15 +537,18 @@ function tareMap_(ss) {
     const manual = numComma_(r[3]);
     const full = num_(r[5]);          // F «вес_полной_г»
     const volume = Math.max(0, Math.round(numComma_(r[1]))); // B «объём_мл», 0 — любой
-    // Без веса пустой тары строка для режима веса бесполезна и не должна
-    // занимать пару (позиция, объём): иначе пустая строка скрыла бы годную.
-    if (!(empty > 0)) return;
     const key = tareKey_(name);
     let a = out.get(key);
     if (!a) {
-      a = { name: name, variants: [] };
+      a = { name: name, variants: [], volumes: [] };
       out.set(key, a);
     }
+    // Список объёмов для переключателя: все активные строки с конкретным B,
+    // даже если вес ещё не заполнен. Пустой B (通用-строка) сюда не попадает.
+    if (volume > 0 && a.volumes.indexOf(volume) === -1) a.volumes.push(volume);
+    // Без веса пустой тары строка для режима веса бесполезна и не должна
+    // занимать пару (позиция, объём): иначе пустая строка скрыла бы годную.
+    if (!(empty > 0)) return;
     // Первая подходящая строка на пару (позиция, объём) — её и берём.
     if (a.variants.some(v => v.volumeMl === volume)) {
       dup.push(name + ' / ' + tareVolumeText_(volume));
@@ -557,7 +560,10 @@ function tareMap_(ss) {
   });
   // Точные объёмы по возрастанию,通用-строка — последней: её берут, только
   // если точной строки нет.
-  out.forEach(a => a.variants.sort((x, y) => (x.volumeMl || 1e9) - (y.volumeMl || 1e9)));
+  out.forEach(a => {
+    a.variants.sort((x, y) => (x.volumeMl || 1e9) - (y.volumeMl || 1e9));
+    a.volumes.sort((x, y) => y - x);
+  });
   if (bad.length) logTareBadDensity_(bad);
   if (dup.length) logTareDuplicates_(dup);
   return out;
@@ -637,13 +643,6 @@ function tareVariantResolve_(v, item) {
   return base;
 }
 
-/** Все варианты тары позиции с уже решённой плотностью (для config). */
-function tareVariantsFor_(item, map) {
-  const t = map ? map.get(tareKey_(item.name)) : null;
-  if (!t) return [];
-  return t.variants.map(v => tareVariantResolve_(v, item));
-}
-
 /**
  * Выбор варианта: точный объём →通用-строка → нет данных.
  * «Подходящая» — строка с весом пустой тары: без него режим веса не работает.
@@ -701,7 +700,9 @@ function logTareDuplicates_(pairs) {
  *通用-строка → нет данных.
  */
 function tareFor_(item, map, volumeMl) {
-  const variants = tareVariantsFor_(item, map);
+  const entry = map ? map.get(tareKey_(item.name)) : null;
+  const variants = entry ? entry.variants.map(v => tareVariantResolve_(v, item)) : [];
+  const volumes = entry ? entry.volumes.slice() : [];
   const v = tareVariantFor_(variants, volumeMl);
   if (!v) {
     // Строки тары нет (или нет для этого объёма): режим веса выключен, но
@@ -712,6 +713,7 @@ function tareFor_(item, map, volumeMl) {
       emptyG: 0, density: ref, source: ref > 0 ? 'справочная' : '',
       fullG: 0, emptyCalcG: 0, volumeMl: 0,
       warn: '', tareWarn: missingTareWarn_(item, volumeMl), variants: variants,
+      volumes: volumes,
     };
   }
   return {
@@ -724,6 +726,7 @@ function tareFor_(item, map, volumeMl) {
     warn: v.densityWarn,
     tareWarn: '',
     variants: variants,
+    volumes: volumes,
   };
 }
 
@@ -767,7 +770,14 @@ function inventoryItems_(ss) {
       // Плотность считает сервер; клиент выбирает вариант по объёму и
       // показывает источник. Для совместимости tare/density — вариант
       // объёма из Описи (или通用-строка).
-      const defaultMl = item.bottleL > 0 ? Math.round(item.bottleL * 1000) : 0;
+      let defaultMl = item.bottleL > 0 ? Math.round(item.bottleL * 1000) : 0;
+      // Если объёма из Описи нет в списке «Тары» (1 л и 0,75, а в Описи 0,7),
+      // для обратной совместимости берём самый большой фактический объём.
+      const tareEntry = tare.get(tareKey_(item.name));
+      if (tareEntry && tareEntry.volumes.length &&
+          (defaultMl <= 0 || tareEntry.volumes.indexOf(defaultMl) === -1)) {
+        defaultMl = tareEntry.volumes[0];
+      }
       const t = tareFor_(item, tare, defaultMl);
       return Object.assign(item, {
         tare: t.emptyG,              // выбранная тара, г
@@ -779,6 +789,7 @@ function inventoryItems_(ss) {
         densityWarn: t.warn,
         tareWarn: t.tareWarn,        // «нет данных о таре для 0,7 л…»
         tareVariants: t.variants,    // все объёмы позиции
+        tareVolumes: t.volumes,      // объёмы из активных строк «Тары», мл
       });
     });
 }

@@ -295,13 +295,13 @@ async function main() {
     // =================================================================
     //  2. Переход из поиска в подсчёт и обратно: запрос не теряется
     // =================================================================
-    await setValue('.screen input.search', 'джин');
-    await clickByText('.screen .row', 'Джин Монки 47');
-    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Джин Монки 47")',
+    await setValue('.screen input.search', 'бурбон расчётный');
+    await clickByText('.screen .row', 'Бурбон Расчётный');
+    await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Бурбон Расчётный")',
       15000, 'экран подсчёта');
     s = await readScreen();
     assert(s.volChips.map(c => c.text).join('|') === '1 л|0,7 л|0,5 л',
-      'переключатель объёма 1 / 0,7 / 0,5: ' + JSON.stringify(s.volChips));
+      'объёмы из «Тары» — 1 / 0,7 / 0,5: ' + JSON.stringify(s.volChips));
     assert(s.volChips.find(c => c.on && c.text === '0,7 л'), 'по умолчанию выбран объём из Описи (0,7)');
     assert(/бутылка 0,7 л/.test(s.body), 'в подписи видно объём из Описи');
 
@@ -322,10 +322,10 @@ async function main() {
     await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Инвентаризация")',
       15000, 'возврат к поиску');
     s = await readScreen();
-    assert(s.search === 'джин', 'после сохранения строка поиска сохранилась: ' + JSON.stringify(s.search));
-    const ginRow = s.rows.find(r => r.title === 'Джин Монки 47');
-    assert(ginRow, 'результат поиска на месте');
-    assert(/1 150/.test(norm(ginRow.value)), 'в строке уже посчитано 1150 мл: ' + norm(ginRow.value));
+    assert(s.search === 'бурбон расчётный', 'после сохранения строка поиска сохранилась: ' + JSON.stringify(s.search));
+    const bourbonRow = s.rows.find(r => r.title === 'Бурбон Расчётный');
+    assert(bourbonRow, 'результат поиска на месте');
+    assert(/1 150/.test(norm(bourbonRow.value)), 'в строке уже посчитано 1150 мл: ' + norm(bourbonRow.value));
     await shot('03-search-root.png');
 
     // Очередь: выбор объёма уехал в запись (в таблицу пойдёт вместе с ней).
@@ -374,40 +374,25 @@ async function main() {
     await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Тоник")',
       15000, 'подсчёт тоника');
     s = await readScreen();
-    // Способы подсчёта: «Бутылками», «В мл», «По весу». По умолчанию — «В мл».
-    assert(s.modeChips.map(c => c.text).join('|') === 'Бутылками|В мл|По весу',
-      'способы подсчёта: ' + JSON.stringify(s.modeChips));
-    assert(s.modeChips.find(c => c.on && c.text === 'В мл'), 'без объёма по умолчанию «В мл»');
-    assert(s.volChips.length === 0, 'пока не выбрали «Бутылками», объёма нет');
-    assert(s.labels.includes('Количество, мл'), 'прежнее «Количество, мл»: ' + JSON.stringify(s.labels));
-
-    // Переключились на «Бутылками»: набор 1 / 0,7 / 0,5 без предвыбранного.
-    await clickByText('.screen .inv-modes .chip', 'Бутылками');
-    s = await readScreen();
-    assert(s.volChips.map(c => c.text).join('|') === '1 л|0,7 л|0,5 л',
-      'без объёма — стандартный набор: ' + JSON.stringify(s.volChips));
-    assert(!s.volChips.some(c => c.on), 'ничего не предвыбрано: ' + JSON.stringify(s.volChips));
-    assert(s.volChips.length === 3, 'ровно 1 / 0,7 / 0,5 — без чужих значений');
-    assert(!s.labels.includes('Полных (закрытых)'), 'пока объём не выбран — нет полей полных бутылок');
-    assert(s.labels.includes('Количество, мл'), 'пока объём не выбран — общее количество: ' + JSON.stringify(s.labels));
+    // Объёмов нет вообще: ни «Бутылками», ни «По весу», и нет пустого переключателя.
+    assert(s.modeChips.length === 0, 'без объёма нет лишних способов: ' + JSON.stringify(s.modeChips));
+    assert(s.volChips.length === 0, 'пустого переключателя объёма нет: ' + JSON.stringify(s.volChips));
+    assert(/объём не задан/i.test(norm(s.body)), 'написано «объём не задан»: ' + norm(s.body).slice(0, 180));
+    assert(!s.labels.includes('Полных (закрытых)'), 'нет полей полных бутылок');
+    assert(s.labels.includes('Количество, мл'), 'осталось «Количество, мл»: ' + JSON.stringify(s.labels));
     await shot('05-no-volume.png');
 
-    // Выбрали 1 л — включился подсчёт бутылками.
-    await clickByText('.screen .chip', '1 л');
+    // Считать можно только «В мл» — без объёма и веса.
+    await setValue('.screen input.qty.big', '300', 0);
     s = await readScreen();
-    assert(s.labels.includes('Полных (закрытых)'), 'после выбора объёма появились полные бутылки');
-    assert(s.labels.includes('Открытая: остаток, мл'), 'поле стало «остаток открытой»: ' + JSON.stringify(s.labels));
-    await setValue('.screen input.qty.big', '2', 0);
-    await setValue('.screen input.qty.big', '300', 1);
-    s = await readScreen();
-    assert(/Итого: 2 300 мл/.test(norm(s.total)), '2 × 1 л + 300 = 2300: ' + norm(s.total));
+    assert(/Итого: 300 мл/.test(norm(s.total)), '300 мл: ' + norm(s.total));
     await clickByText('button', 'Сохранить');
     // Возврат — в тот же раздел «Вино» с прежним поиском.
     await waitFor('document.querySelector(".screen input.search") && document.querySelector(".screen h1").textContent.includes("Вино")',
       15000, 'возврат в раздел');
     s = await readScreen();
     const tonicRow = s.rows.find(r => r.title === 'Тоник для коктелей');
-    assert(tonicRow && /2 300/.test(norm(tonicRow.value)), 'тоник записан: ' + JSON.stringify(tonicRow));
+    assert(tonicRow && /300/.test(norm(tonicRow.value)), 'тоник записан: ' + JSON.stringify(tonicRow));
 
     // «Объём не применяется» — переключателя нет совсем.
     await setValue('.screen input.search', 'шпатен');

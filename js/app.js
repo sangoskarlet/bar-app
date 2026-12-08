@@ -3551,7 +3551,7 @@ function screenInvCount(item, prefill = null) {
   }
 
   // ---- Партии: одна позиция может быть в бутылках разного объёма.
-  const partiesAllowed = () => !isPiece && state.mode !== 'ml' && volumeAllowed;
+  const partiesAllowed = () => !isPiece && item.unit !== 'г' && state.mode !== 'ml' && volumeAllowed;
   function partyVolumeMl(p) {
     const v = p && Number(p.volumeL);
     if (v > 0) return Math.round(v * 1000);

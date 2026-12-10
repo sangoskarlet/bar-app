@@ -906,9 +906,13 @@ function ensureContainersSheet_(ss) {
   } else if (first === CONTAINER_HEADERS[0]) {
     // Лист уже по нашей схеме (например, владелец добавил строки вручную):
     // досоздаём только служебный ID-столбец, данные не трогаем.
-    if (!str_(sh.getRange(1, CONTAINER_ID_COLUMN).getValue())) {
+    const idHead = str_(sh.getRange(1, CONTAINER_ID_COLUMN).getValue());
+    if (!idHead) {
       sh.getRange(1, CONTAINER_ID_COLUMN).setValue(CONTAINER_HEADERS[CONTAINER_ID_COLUMN - 1]).setFontWeight('bold');
       try { sh.setColumnWidth(CONTAINER_ID_COLUMN, 120); } catch (e) { /* ширина — не критично */ }
+    } else if (idHead !== CONTAINER_HEADERS[CONTAINER_ID_COLUMN - 1]) {
+      log_('Ёмкости', 'колонка I занята «' + idHead + '» — ID-столбец не трогаю');
+      return sh;
     }
     // Служебный ID не мешает владельцу: схема на виду остаётся A–H.
     try { if (typeof sh.hideColumns === 'function') sh.hideColumns(CONTAINER_ID_COLUMN); } catch (e) { /* не критично */ }

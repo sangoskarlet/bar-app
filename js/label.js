@@ -324,6 +324,88 @@ export function labelDataUrl(canvas) {
   return canvas.toDataURL('image/png');
 }
 
+/**
+ * ЭТИКЕТКА ЁМКОСТИ: крупный номер на стикере 30×20.
+ *
+ * Отдельный шаблон того же размера 240 × 160 точек и того же пути печати
+ * (PNG → Label Expert). Существующая этикетка заготовки не меняется.
+ *
+ * На этикетке: номер ёмкости максимально крупно (это главное — по нему
+ * находят банку) и мелкая подпись с типом/названием. Номер подбирается
+ * по ширине и высоте, поэтому «7» и «17» читаются одинаково крупно.
+ *
+ * @param {{code?:string|number, type?:string, name?:string}} opts
+ * @returns {{canvas:HTMLCanvasElement, code:string, subtitle:string,
+ *            numberSize:number, subtitleSize:number}}
+ */
+export function buildContainerLabel(opts = {}) {
+  const code = String(opts.code === null || opts.code === undefined ? '' : opts.code).trim() || '—';
+  const type = String(opts.type || '').trim();
+  const name = String(opts.name || '').trim();
+  const { width: W, height: H, safe } = LABEL;
+  const maxW = W - safe * 2;        // 208 точек
+
+  // Подпись — тип мелким шрифтом (как просил владелец). Если тип не задан,
+  // печатаем человеческое название, чтобы этикетка не осталась без подписи.
+  let subtitle = type || name;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#000000';
+
+  // Подпись — снизу: подбираем кегль 26 → 18, чтобы влезла в одну строку.
+  let subtitleSize = 0;
+  if (subtitle) {
+    for (const size of [26, 24, 22, 20, 18]) {
+      ctx.font = `700 ${size}px ${FONT}`;
+      if (ctx.measureText(subtitle).width <= maxW) { subtitleSize = size; break; }
+    }
+    if (!subtitleSize) {
+      subtitleSize = 18;
+      ctx.font = `700 ${subtitleSize}px ${FONT}`;
+      subtitle = ellipsize(ctx, subtitle, maxW);
+    }
+  }
+  const subtitleH = subtitleSize ? Math.round(subtitleSize * 1.2) : 0;
+  const gap = subtitleSize ? GAP : 0;
+
+  // Номер: всё оставшееся место. Кегль ограничен и высотой, и шириной.
+  const numAvailH = (H - safe * 2) - subtitleH - gap;
+  let numberSize = Math.max(40, Math.min(120, numAvailH));
+  let shownCode = code;
+  for (; numberSize > 40; numberSize--) {
+    ctx.font = `900 ${numberSize}px ${FONT}`;
+    if (ctx.measureText(code).width <= maxW) break;
+  }
+  ctx.font = `900 ${numberSize}px ${FONT}`;
+  if (ctx.measureText(shownCode).width > maxW) shownCode = ellipsize(ctx, code, maxW);
+  const numberH = Math.min(numAvailH, Math.round(numberSize * 1.15));
+
+  // Номер — по центру верхней части.
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `900 ${numberSize}px ${FONT}`;
+  ctx.fillText(shownCode, W / 2, safe + numberH / 2);
+
+  // Подпись — по нижней границе безопасной зоны.
+  if (subtitle) {
+    ctx.textBaseline = 'top';
+    ctx.font = `700 ${subtitleSize}px ${FONT}`;
+    ctx.fillText(subtitle, W / 2, H - safe - subtitleH + Math.round(subtitleSize * 0.1));
+  }
+
+  toBlackAndWhite(ctx, W, H);
+
+  return { canvas, code, subtitle, numberSize, subtitleSize };
+}
+
 // ---------------------------------------------------------------------
 //  PNG ДЛЯ ПРИЛОЖЕНИЯ: 8-битный полутоновой, без альфа-канала, с DPI
 //

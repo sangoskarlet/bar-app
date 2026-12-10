@@ -61,6 +61,7 @@ const SHEETS = {
   stopStock: 'Стоп-лист — остатки', // количества из колонки «Блюда на остатке» (справка)
   kitchen:   'Кухня',               // позиции кухни и служебные строки: в стоп-лист бара не идут
   tare:      'Тара',                // веса бутылок для ввода по весу (создаётся автоматически)
+  containers: 'Ёмкости',            // реестр тары: банки, гастроёмкости, контейнеры, пакеты (создаётся автоматически)
 };
 
 // В каком столбце листа лежит ID записи (считаем с 1: A=1, B=2 ...).
@@ -73,6 +74,7 @@ const ID_COLUMN = {
   processing: 11, // Акты переработки: K
   processingClose: 16, // Акты переработки: P «ID закрытия» (закрытие акта, где выход записали позже)
   stoplist: 11, // Стоп-лист: K «id» (после «этаж»)
+  container: 9, // Ёмкости: I «ID записи» (A–H — реестр, I — служебный ID)
 };
 
 const DIRECTIONS = ['Кухня → Бар', 'Бар → Кухня'];
@@ -93,6 +95,7 @@ function doGet(e) {
   try {
     const action = (e && e.parameter && e.parameter.action) || '';
     if (action === 'config') return json_(getConfig_());
+    if (action === 'containers') return json_({ ok: true, containers: containers_(ss_()) });
     if (action === 'ttkPhoto') return json_(getTtkPhoto_(e.parameter.id));
     if (action === 'photoVerdict') return json_(getPhotoVerdict_(e.parameter.id));
     if (action === 'photos') return json_(getPhotoHistory_(e.parameter.limit));
@@ -245,12 +248,22 @@ function getConfig_() {
     log_('Стоп-лист', 'не прочитан: ' + String(e && e.stack || e));
   }
 
+  // Реестр ёмкостей: общий для всех позиций. Ошибка чтения не ломает config —
+  // тогда в подсчёте просто не будет готовых ёмкостей (добавить можно на месте).
+  let containers = [];
+  try {
+    containers = containers_(ss);
+  } catch (e) {
+    log_('Ёмкости', 'не прочитаны: ' + String(e && e.stack || e));
+  }
+
   return {
     theme, ok: true, employees, items, reasons, zones, ttk, inventory, acts, shelfLife, factOfDay, checklists,
     photoZones, photoRefs, photoRefLimit: PHOTO_MAX_REFS,
     features,
     pairs,
     stopList,
+    containers,
     directions: DIRECTIONS, units: UNITS };
 }
 
@@ -319,6 +332,70 @@ function actTemplates_(ss) {
  * ===================================================================== */
 
 const TARE_HEADERS = ['позиция', 'объём_мл', 'вес_пустой_г', 'плотность_вручную', 'активен', 'вес_полной_г'];
+
+/* =====================================================================
+ *  ЁМКОСТИ (ТАРА) — реестр банок, гастроёмкостей, контейнеров и пакетов
+ * =====================================================================
+ *
+ *  Зачем: один и тот же товар лежит и в заводских пакетах, и в пересыпанных
+ *  банках. Банки разной формы и веса, поэтому тара привязана к ЁМКОСТИ, а не
+ *  к позиции: у каждой банки свой номер на стикере и свой вес пустой.
+ *
+ *  Лист «Ёмкости» (создаётся автоматически, приложение его только читает):
+ *    A код       — короткий номер на стикере: 1, 2, … 17 (уникален, но не блокируем)
+ *    B название  — человеческое: «банка стекло 0,5 с крышкой»
+ *    C тип       — «банка», «гастро 1/6», «контейнер», «пакет» — для фильтра
+ *    D вес_г     — вес ПУСТОЙ ёмкости, разовый замер; пусто = вычитать нечего
+ *    E объём_мл  — объём ёмкости, мл (справочно)
+ *    F фото      — ссылка на файл (необязательно)
+ *    G заметка   — свободный текст
+ *    H активен   — пусто/«да» = используется; «нет»/«выкл» = пропустить
+ *    I ID записи — служебный ID для очереди (в приложении не показывается)
+ *
+ *  Код не блокируем жёстко: владелец может случайно повторить номер. Дубли
+ *  подсвечиваются в листе и в приложении; в подсчёте берётся ПЕРВАЯ активная
+ *  запись с этим кодом (см. containerByCode_ / containerPickable в app.js).
+ * ===================================================================== */
+
+const CONTAINER_HEADERS = ['код', 'название', 'тип', 'вес_г', 'объём_мл', 'фото', 'заметка',
+  'активен', 'ID записи'];
+const CONTAINER_ID_COLUMN = 9;             // I — «ID записи»
+const CONTAINER_WEIGHT_MAX = 5000;         // г: тяжелее банки/гастроёмкости не бывает
+const CONTAINER_VOLUME_MAX = 20000;        // мл
+
+/**
+ * Новые колонки «Описи» и «Подсчёта». Добавляются в КОНЕЦ: прежние столбцы
+ * не двигаются, ID «Подсчёта» остаётся в P, формулы «Итога инвентаризации»
+ * по-прежнему суммируют K («Итого»).
+ *
+ *  Опись:   M «нетто_упаковки_г» — вес нетто одной заводской упаковки (пачки).
+ *  Подсчёт: W «Режим», X «Ёмкость», Y «Брутто, г», Z «Тара ёмкости, г»,
+ *           AA «Нетто упаковки, г», AB «Пачек».
+ */
+const INV_PACK_NET_COLUMN = 13;            // M «Описи»
+const INV_PACK_NET_HEADER = 'нетто_упаковки_г';
+const INV_COUNT_EXTRA = [
+  { col: 23, head: 'Режим', width: 110 },
+  { col: 24, head: 'Ёмкость', width: 100 },
+  { col: 25, head: 'Брутто, г', width: 100 },
+  { col: 26, head: 'Тара ёмкости, г', width: 130 },
+  { col: 27, head: 'Нетто упаковки, г', width: 150 },
+  { col: 28, head: 'Пачек', width: 80 },
+];
+
+/**
+ * Режим записи → как есть в «Подсчёте»!W. Принимаем и «емкость» без «ё»:
+ * старый/сторонний клиент не должен получить пустой режим из-за буквы.
+ */
+const INVENTORY_MODES = ['упаковка', 'ёмкость', 'россыпь', 'мл', 'бутылки', 'вес', 'шт'];
+
+function inventoryMode_(v) {
+  const s = str_(v).toLowerCase();
+  if (!s) return '';
+  const fixed = s.replace(/емкость/g, 'ёмкость');
+  return INVENTORY_MODES.indexOf(fixed) >= 0 ? fixed : '';
+}
+
 
 /** Разумные пределы расчётной плотности, г/мл. Вне них — не считаем. */
 const DENSITY_CALC_MIN = 0.70;
@@ -810,6 +887,228 @@ function tareFor_(item, map, volumeMl) {
 }
 
 /**
+ * Лист «Ёмкости»: создаёт и пишет шапку при первом чтении.
+ * Существующий лист с данными не перезаписывает: владелец ведёт его сам.
+ * Повторный вызов безопасен.
+ */
+function ensureContainersSheet_(ss) {
+  let sh = ss.getSheetByName(SHEETS.containers);
+  if (!sh) {
+    try { sh = ss.insertSheet(SHEETS.containers); } catch (e) { sh = ss.getSheetByName(SHEETS.containers); }
+    if (!sh) throw new Error('Не удалось создать лист «' + SHEETS.containers + '»');
+    log_('Ёмкости', 'создан лист «' + SHEETS.containers + '»');
+  }
+  const first = str_(sh.getRange(1, 1).getValue());
+  if (!first) {
+    sh.getRange(1, 1, 1, CONTAINER_HEADERS.length).setValues([CONTAINER_HEADERS]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+    styleContainersSheet_(sh);
+  } else if (first === CONTAINER_HEADERS[0]) {
+    // Лист уже по нашей схеме (например, владелец добавил строки вручную):
+    // досоздаём только служебный ID-столбец, данные не трогаем.
+    const idHead = str_(sh.getRange(1, CONTAINER_ID_COLUMN).getValue());
+    if (!idHead) {
+      sh.getRange(1, CONTAINER_ID_COLUMN).setValue(CONTAINER_HEADERS[CONTAINER_ID_COLUMN - 1]).setFontWeight('bold');
+      try { sh.setColumnWidth(CONTAINER_ID_COLUMN, 120); } catch (e) { /* ширина — не критично */ }
+    } else if (idHead !== CONTAINER_HEADERS[CONTAINER_ID_COLUMN - 1]) {
+      log_('Ёмкости', 'колонка I занята «' + idHead + '» — ID-столбец не трогаю');
+      return sh;
+    }
+    // Служебный ID не мешает владельцу: схема на виду остаётся A–H.
+    try { if (typeof sh.hideColumns === 'function') sh.hideColumns(CONTAINER_ID_COLUMN); } catch (e) { /* не критично */ }
+  } else {
+    log_('Ёмкости', 'лист занят чужой шапкой «' + first + '» — не перестраиваю');
+  }
+  return sh;
+}
+
+/** Оформление нового листа: ширины, числовые форматы, проверки, подсветка. */
+function styleContainersSheet_(sh) {
+  try {
+    sh.setColumnWidth(1, 70);
+    sh.setColumnWidth(2, 300);
+    sh.setColumnWidth(3, 140);
+    sh.setColumnWidth(4, 100);
+    sh.setColumnWidth(5, 110);
+    sh.setColumnWidth(6, 240);
+    sh.setColumnWidth(7, 260);
+    sh.setColumnWidth(8, 100);
+    sh.setColumnWidth(9, 120);
+  } catch (e) { /* ширины — не критично */ }
+  const rows = Math.max(sh.getMaxRows() - 1, 1);
+  try { sh.getRange(2, 4, rows, 1).setNumberFormat('0.###'); } catch (e) { /* формат */ }
+  try { sh.getRange(2, 5, rows, 1).setNumberFormat('0.###'); } catch (e) { /* формат */ }
+  try {
+    sh.getRange(2, 4, rows, 1).setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireNumberBetween(0, CONTAINER_WEIGHT_MAX)
+      .setAllowInvalid(false)
+      .setHelpText('вес ПУСТОЙ ёмкости, г')
+      .build());
+  } catch (e) { log_('Ёмкости', 'проверка веса не поставлена: ' + e); }
+  try {
+    sh.getRange(2, 5, rows, 1).setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireNumberBetween(0, CONTAINER_VOLUME_MAX)
+      .setAllowInvalid(false)
+      .setHelpText('объём ёмкости, мл')
+      .build());
+  } catch (e) { log_('Ёмкости', 'проверка объёма не поставлена: ' + e); }
+  // «активен» — настоящий чекбокс, как в «Описи»!L: клиент читает true, а не текст.
+  try {
+    sh.getRange(2, 8, rows, 1).setDataValidation(SpreadsheetApp.newDataValidation()
+      .requireCheckbox().setAllowInvalid(true).build());
+  } catch (e) { log_('Ёмкости', 'чекбокс «активен» не поставлен: ' + e); }
+  // Служебный ID (I) скрыт: владелец видит ровно обещанные A–H.
+  try { if (typeof sh.hideColumns === 'function') sh.hideColumns(CONTAINER_ID_COLUMN); } catch (e) { /* не критично */ }
+  styleContainersRules_(sh, rows);
+}
+
+/**
+ * Подсветка дублей кода и пустого веса. Уникальность НЕ блокируем: опечатка
+ * не должна мешать сохранить строку. Дубль красим красным, пустой вес —
+ * жёлтым; в приложении дубли тоже подсвечиваются.
+ */
+function styleContainersRules_(sh, rows) {
+  if (typeof sh.getConditionalFormatRules !== 'function' ||
+      typeof SpreadsheetApp.newConditionalFormatRule !== 'function') return;
+  try {
+    const rules = sh.getConditionalFormatRules();
+    const range = sh.getRange(2, 1, rows, CONTAINER_HEADERS.length);
+    const hasDup = rules.some(function (r) {
+      try {
+        const c = r.getBooleanCondition();
+        const vals = c && c.getCriteriaValues ? c.getCriteriaValues() : [];
+        return vals && vals.length && String(vals[0]).indexOf('COUNTIF($A$2:$A$1000') >= 0;
+      } catch (e) { return false; }
+    });
+    if (!hasDup) {
+      rules.unshift(SpreadsheetApp.newConditionalFormatRule()
+        .whenFormulaSatisfied('=AND($A2<>"",COUNTIF($A$2:$A$1000,$A2)>1)')
+        .setBackground('#f4cccc')
+        .setRanges([range])
+        .build());
+    }
+    // Пустой вес: ёмкость выбрать можно, но вычитать нечего — видно сразу.
+    const hasEmpty = rules.some(function (r) {
+      try {
+        return r.getRanges().some(function (rg) {
+          return rg.getSheet().getName() === sh.getName() && rg.getColumn() === 4;
+        });
+      } catch (e) { return false; }
+    });
+    if (!hasEmpty) {
+      rules.push(SpreadsheetApp.newConditionalFormatRule()
+        .whenFormulaSatisfied('=AND($A2<>"",$D2="")')
+        .setBackground('#fff2cc')
+        .setRanges([range])
+        .build());
+    }
+    sh.setConditionalFormatRules(rules);
+  } catch (e) { log_('Ёмкости', 'подсветка дублей/пустого веса не поставлена: ' + e); }
+}
+
+/**
+ * Реестр ёмкостей из листа. Возвращает ВСЕ строки с кодом, включая
+ * выключенные и дубли: приложение само решает, что показывать. Порядок —
+ * как в листе (сверху вниз): первая запись кода главная.
+ */
+function containers_(ss) {
+  let sh;
+  try { sh = ensureContainersSheet_(ss); } catch (e) { return []; }
+  if (!sh) return [];
+  const out = [];
+  rows_(ss, SHEETS.containers).forEach(function (r) {
+    const code = str_(r[0]);
+    if (!code) return;
+    out.push({
+      code: code,
+      name: str_(r[1]),
+      type: str_(r[2]),
+      weightG: Math.round(numComma_(r[3]) * 10) / 10,
+      volumeMl: Math.round(numComma_(r[4]) * 10) / 10,
+      photo: str_(r[5]),
+      note: str_(r[6]),
+      active: tareActive_(r[7]),
+      id: str_(r[8]),
+    });
+  });
+  return out;
+}
+
+/**
+ * Ёмкость по коду: ПЕРВАЯ АКТИВНАЯ запись, как договорились с владельцем.
+ * Сравнение без регистра и лишних пробелов. Нет — null.
+ */
+function containerByCode_(list, code) {
+  const key = str_(code).toLowerCase();
+  if (!key) return null;
+  const all = Array.isArray(list) ? list : [];
+  for (let i = 0; i < all.length; i++) {
+    if (all[i].active !== false && str_(all[i].code).toLowerCase() === key) return all[i];
+  }
+  return null;
+}
+
+/**
+ * Быстрое добавление ёмкости из приложения (кнопка «Новая ёмкость» в подсчёте).
+ * Пишет строку в конец листа. Код не уникализирует: дубль подсветится, а в
+ * подсчёте возьмётся первая активная запись. Возвращает созданную ёмкость.
+ */
+function saveContainer_(ss, sheet, rec, id) {
+  const code = str_(rec.code).slice(0, 20);
+  if (!code) return { error: 'Не указан номер ёмкости' };
+  // rec.type — служебный тип записи очереди ('container'); тип ёмкости
+  // приходит отдельным полем containerType, иначе они затирали бы друг друга.
+  const type = str_(rec.containerType || rec.kind).slice(0, 60);
+  const rawWeightNum = rec.weightG === '' || rec.weightG === null || rec.weightG === undefined
+    ? 0 : numComma_(rec.weightG);
+  // Пустой/нулевой вес пишем пустой ячейкой: 0 г у тары смысла не имеет,
+  // а жёлтая подсветка «вес не задан» должна работать.
+  const rawWeight = rawWeightNum > 0 ? rawWeightNum : '';
+  if (rawWeightNum < 0 || rawWeightNum > CONTAINER_WEIGHT_MAX) {
+    return { error: 'Некорректный вес ёмкости (0–' + CONTAINER_WEIGHT_MAX + ' г)' };
+  }
+  const rawVolumeNum = rec.volumeMl === '' || rec.volumeMl === null || rec.volumeMl === undefined
+    ? 0 : numComma_(rec.volumeMl);
+  const rawVolume = rawVolumeNum > 0 ? rawVolumeNum : '';
+  if (rawVolumeNum < 0 || rawVolumeNum > CONTAINER_VOLUME_MAX) {
+    return { error: 'Некорректный объём ёмкости (0–' + CONTAINER_VOLUME_MAX + ' мл)' };
+  }
+  const name = str_(rec.containerName || rec.label).slice(0, 120) || ((type || 'ёмкость') + ' №' + code);
+  const photo = str_(rec.photo).slice(0, 500);
+  const note = str_(rec.note).slice(0, 500);
+  const active = rec.active !== false;
+  ensureInventoryCountExtra_(ss.getSheetByName(SHEETS.invCounts));
+  addRow_(sheet, [
+    text_(code, 20), text_(name, 120), text_(type, 60),
+    rawWeight === '' ? '' : rawWeight, rawVolume === '' ? '' : rawVolume,
+    text_(photo, 500), text_(note, 500), active, "'" + id,
+  ]);
+  return {
+    container: {
+      code: code, name: name, type: type,
+      weightG: rawWeight === '' ? 0 : Math.round(rawWeight * 10) / 10,
+      volumeMl: rawVolume === '' ? 0 : Math.round(rawVolume * 10) / 10,
+      photo: photo, note: note, active: active, id: id,
+    },
+  };
+}
+
+/**
+ * Новые колонки «Подсчёта» (W–AB). Заголовки пишем, только если их ещё нет:
+ * чужие подписи не затираем, повторный вызов ничего не делает.
+ */
+function ensureInventoryCountExtra_(sheet) {
+  if (!sheet) return;
+  INV_COUNT_EXTRA.forEach(function (h) {
+    if (str_(sheet.getRange(1, h.col).getValue()) !== h.head) {
+      sheet.getRange(1, h.col).setValue(h.head).setFontWeight('bold');
+      try { sheet.setColumnWidth(h.col, h.width); } catch (e) { /* ширина */ }
+    }
+  });
+}
+
+
+/**
  * Опись для инвентаризации.
  * Столбцы: Категория | Вид | Позиция | Ед. учёта | Объём тары | Вес пустой тары, г |
  *          Плотность | Показывать | Код | Ед. в учётной системе |
@@ -824,6 +1123,10 @@ function tareFor_(item, map, volumeMl) {
  *
  * «Объём не применяется» (L, галочка) — для разливного и порционного: экран
  * подсчёта не предлагает объём, считаем общее количество, как раньше.
+ *
+ * «Нетто упаковки, г» (M) — вес нетто одной заводской упаковки (пачки). Если
+ * заполнен, в подсчёте появляется режим «В упаковке»: пачек × нетто. Это
+ * отдельный, не бутылочный режим: весы для него не нужны.
  */
 function inventoryItems_(ss) {
   const tare = tareMap_(ss);
@@ -836,6 +1139,7 @@ function inventoryItems_(ss) {
       // Пока новый столбец не заполнен у позиции — объём из старого. Если и там
       // пусто, объёма нет: позиция считается общим количеством, как раньше.
       const bottleL = newL > 0 ? newL : (unit !== 'шт' && volume > 0 ? volume / 1000 : 0);
+      const packNetG = numComma_(r[INV_PACK_NET_COLUMN - 1]); // M «нетто_упаковки_г»
       const item = {
         category: str_(r[0]) || 'Прочее',
         kind: str_(r[1]),
@@ -844,6 +1148,8 @@ function inventoryItems_(ss) {
         volume,
         bottleL: Math.round(bottleL * 1000) / 1000,
         noVolume: r[11] === true,
+        // Нетто одной упаковки, г. 0 — режима «В упаковке» у позиции нет.
+        packNetG: packNetG > 0 ? Math.round(packNetG * 1000) / 1000 : 0,
       };
       // Варианты тары по объёмам: 0,5 / 0,7 / 1,0 могут иметь свой вес.
       // Плотность считает сервер; клиент выбирает вариант по объёму и
@@ -2371,9 +2677,10 @@ function saveOne_(ss, staff, authMemo, rec) {
   const type = rec.type;
   if (!ID_COLUMN[type]) return { id, status: 'error', error: 'Неизвестный тип записи: ' + type };
 
-  // Админ: только переносы, списания и инвентаризация Gift-shop
+  // Админ: переносы, списания, инвентаризация Gift-shop и реестр ёмкостей
+  // (ёмкости — общий справочник, их может добавить любой сотрудник).
   if (/^админ/i.test(auth.role)) {
-    if (['transfer', 'writeoff', 'inventory'].indexOf(type) === -1) {
+    if (['transfer', 'writeoff', 'inventory', 'container'].indexOf(type) === -1) {
       return { id, status: 'error', error: 'Админу этот раздел недоступен' };
     }
     if (type === 'inventory') {
@@ -2388,12 +2695,18 @@ function saveOne_(ss, staff, authMemo, rec) {
   const sheetName = {
     transfer: SHEETS.transfers, writeoff: SHEETS.writeoffs,
     photo: SHEETS.photos, inventory: SHEETS.invCounts, processing: SHEETS.acts, processingClose: SHEETS.acts,
-    stoplist: SHEETS.stopList,
+    stoplist: SHEETS.stopList, container: SHEETS.containers,
   }[type];
   let sheet = ss.getSheetByName(sheetName);
-  // «Стоп-лист» создаётся сам: запись не должна пропасть, если лист ещё не создан.
+  // «Стоп-лист» и «Ёмкости» создаются сами: запись не должна пропасть,
+  // если лист ещё не создан (например, первый запуск после обновления).
   if (!sheet && type === 'stoplist') {
     try { sheet = ensureStopSheet_(ss); } catch (e) { log_('Стоп-лист', 'лист не создан: ' + e); }
+  }
+  if (type === 'container') {
+    // Лист мог быть создан владельцем без служебного ID-столбца: приводим
+    // схему к A–I, данные не трогаем.
+    try { sheet = ensureContainersSheet_(ss); } catch (e) { log_('Ёмкости', 'лист не создан: ' + e); }
   }
   if (!sheet) return { id, status: 'error', error: 'Нет листа «' + sheetName + '»' };
 
@@ -2428,6 +2741,11 @@ function saveOne_(ss, staff, authMemo, rec) {
     return { id, status: 'saved' };
   }
 
+  if (type === 'container') {
+    const saved = saveContainer_(ss, sheet, rec, id);
+    if (saved.error) return { id, status: 'error', error: saved.error };
+    return { id, status: 'saved', container: saved.container };
+  }
   if (type === 'inventory') return saveInventory_(ss, sheet, auth, rec, id, created, received, comment);
   if (type === 'processing') return saveProcessing_(ss, sheet, auth, rec, id, created, received, comment);
   if (type === 'stoplist') return saveStopListItem_(ss, sheet, auth, rec, id, created, received, comment);
@@ -2605,10 +2923,14 @@ function savePhoto_(ss, sheet, auth, rec, id, created, received, comment) {
  * Текст разбивки по партиям для колонки «Подсчёт»!V:
  *   «0.7×1; 0.5×1» — полные бутылки;
  *   «0.7×894мл» — партия, взвешенная на весах;
- *   «0.7×1+150мл» — полная + открытый остаток.
+ *   «0.7×1+150мл» — полная + открытый остаток;
+ *   «ёмкость №3: 450−320=130г» — партия в ёмкости из реестра.
  */
 function partiesText_(parties) {
   return parties.map(function (p) {
+    if (p.kind === 'container') {
+      return 'ёмкость №' + p.container + ': ' + p.gross + '−' + p.tare + '=' + p.net + 'г';
+    }
     const vol = String(p.volumeL).replace(/\.0+$/, '');
     if (p.weight !== null && p.full === 0) return vol + '×' + p.measuredMl + 'мл';
     if (p.full === 0 && p.openMl) return vol + '×' + Math.round(p.openMl) + 'мл';
@@ -2620,15 +2942,63 @@ function partiesText_(parties) {
 }
 
 /**
- * Партии одной записи: [{volumeL, full?, openMl?, weight?}].
- * Каждая партия независима: у весовой берётся тара и плотность ЕЁ объёма.
+ * Партии одной записи. Два вида:
+ *   бутылочная: {volumeL, full?, openMl?, weight?} — тара и плотность ЕЁ объёма;
+ *   в ёмкости:  {kind:'container', container:'3', gross:450} — вес берётся из
+ *               реестра «Ёмкости», ничего не угадываем: нет веса — ошибка.
+ *
+ * Ёмкость даёт ГРАММЫ нетто. Если позиция в мл, переводим по плотности
+ * (та же, что у позиции: ручная/расчётная/справочная). Нет плотности — ошибка,
+ * а не выдуманный ноль.
+ *
  * Возвращает либо {error}, либо готовые поля для «Подсчёта».
  */
-function prepareInventoryParties_(item, list) {
+function prepareInventoryParties_(item, list, containers) {
   if (item.unit === 'шт') return { error: 'Партии не для штучных позиций' };
   const out = [];
   for (let i = 0; i < list.length; i++) {
     const raw = list[i] || {};
+    if (str_(raw.kind) === 'container') {
+      const code = str_(raw.container);
+      if (!code) return { error: 'Не указан номер ёмкости' };
+      const c = containerByCode_(containers, code);
+      if (!c) {
+        return { error: 'Нет ёмкости №' + code + ' в реестре «' + SHEETS.containers + '»' };
+      }
+      const tare = num_(c.weightG);
+      if (!(tare > 0)) {
+        return { error: 'У ёмкости №' + code + ' не задан вес — взвесьте пустую ёмкость' };
+      }
+      const gross = raw.gross === '' || raw.gross === null || raw.gross === undefined
+        ? NaN : Number(raw.gross);
+      if (!(gross >= 0 && gross < 100000)) return { error: 'Некорректный вес брутто в партии' };
+      if (!(gross > tare)) {
+        return {
+          error: 'Брутто ' + gross + ' г не больше веса ёмкости ' + tare +
+            ' г (№' + code + ') — проверьте вес',
+        };
+      }
+      const netG = gross - tare;
+      let density = 0;
+      if (item.unit === 'мл') {
+        density = item.density > 0 ? item.density : refDensity_(item);
+        if (!(density > 0)) {
+          return {
+            error: 'Нет плотности для ' + item.name + ': ёмкость даёт граммы, а позиция в мл. ' +
+              'Впишите «плотность_вручную» в лист «' + SHEETS.tare + '»',
+          };
+        }
+      }
+      const net = item.unit === 'мл' ? netG / density : netG;
+      out.push({
+        kind: 'container', container: code, containerName: c.name, containerType: c.type,
+        gross: gross, tare: tare, netG: Math.round(netG * 10) / 10,
+        net: Math.round(net * 10) / 10, density: density,
+        volumeL: null, volumeMl: 0, full: 0, openMl: null, weight: null, measuredMl: null,
+        ml: net,
+      });
+      continue;
+    }
     const volumeL = Number(raw.volumeL);
     if (!(volumeL > 0 && volumeL <= 10)) return { error: 'Некорректный объём в партии' };
     const vol = Math.round(volumeL * 1000) / 1000;
@@ -2671,27 +3041,39 @@ function prepareInventoryParties_(item, list) {
   }
   if (!out.length) return { error: 'Нет партий' };
   const sum = function (arr, f) { return arr.reduce(function (s, x) { return s + (f(x) || 0); }, 0); };
-  const anyWeight = out.some(function (p) { return p.weight !== null; });
+  const anyWeight = out.some(function (p) { return p.kind !== 'container' && p.weight !== null; });
+  const anyContainer = out.some(function (p) { return p.kind === 'container'; });
   const rawTotal = sum(out, function (p) { return p.ml; });
   const total = anyWeight ? Math.round(rawTotal) : Math.round(rawTotal * 10) / 10;
+  const bottle = out.filter(function (p) { return p.kind !== 'container'; });
   const one = out.length === 1 ? out[0] : null;
-  const sameVol = out.every(function (p) { return p.volumeL === out[0].volumeL; });
-  const openTotal = sum(out, function (p) { return p.openMl; });
-  const weightTotal = sum(out, function (p) { return p.weight; });
+  const sameVol = bottle.length === out.length &&
+    out.every(function (p) { return p.volumeL === out[0].volumeL; });
+  const openTotal = sum(bottle, function (p) { return p.openMl; });
+  const weightTotal = sum(bottle, function (p) { return p.weight; });
+  const containersIn = out.filter(function (p) { return p.kind === 'container'; });
   return {
     parties: out,
     total: total,
-    full: sum(out, function (p) { return p.full; }),
+    full: sum(bottle, function (p) { return p.full; }),
     openMl: openTotal > 0 ? openTotal : null,
     weight: weightTotal > 0 ? weightTotal : null,
-    volumeL: one ? one.volumeL : null,
-    volumeMl: one ? one.volumeMl : null,
-    usedVolumeL: sameVol ? out[0].volumeL : '',
-    measuredMl: one && one.measuredMl !== null ? one.measuredMl : '',
-    densityCell: one && one.density > 0 ? Math.round(one.density * 1000) / 1000 : '',
-    tareCell: one && one.tare > 0 ? one.tare : '',
-    densitySourceCell: one && one.weight !== null ? one.densitySource : '',
+    volumeL: bottle.length && one && one.kind !== 'container' ? one.volumeL : null,
+    volumeMl: bottle.length && one && one.kind !== 'container' ? one.volumeMl : null,
+    usedVolumeL: sameVol && out.length ? out[0].volumeL : '',
+    measuredMl: one && one.kind !== 'container' && one.measuredMl !== null ? one.measuredMl : '',
+    densityCell: one && one.kind !== 'container' && one.density > 0
+      ? Math.round(one.density * 1000) / 1000 : '',
+    tareCell: one && one.kind !== 'container' && one.tare > 0 ? one.tare : '',
+    densitySourceCell: one && one.kind !== 'container' && one.weight !== null ? one.densitySource : '',
     partiesText: partiesText_(out),
+    // Поля для «Подсчёта» W–AB (режим «В ёмкости»).
+    containerCodes: containersIn.map(function (p) { return p.container; }).join(', '),
+    containerNames: containersIn.map(function (p) { return '№' + p.container; }).join(', '),
+    grossTotal: anyContainer ? Math.round(sum(containersIn, function (p) { return p.gross; }) * 10) / 10 : '',
+    containerTareTotal: anyContainer ? Math.round(sum(containersIn, function (p) { return p.tare; }) * 10) / 10 : '',
+    containerNetGTotal: anyContainer ? Math.round(sum(containersIn, function (p) { return p.netG; }) * 10) / 10 : '',
+    hasContainer: anyContainer,
   };
 }
 
@@ -2712,9 +3094,17 @@ function prepareInventoryParties_(item, list) {
  * приходит в литровых, 0,7 и 0,5. Выбранный объём пишется в «Подсчёт»!Q и участвует
  * в «Итого»; открытые бутылки (мл/вес) и штуки считаются как раньше.
  *
+ * Партии одной записи. Три способа счёта (rec.mode):
+ *   «упаковка» — пачек × нетто_упаковки_г, весы не нужны;
+ *   «ёмкость»  — выбор ёмкости из реестра + брутто → (брутто − вес_г);
+ *   «россыпь»  — взвесили в пакете/лётке, вес как есть, без вычитания тары.
+ * Прежние «бутылки» / «вес» / «мл» работают как раньше.
+ *
  * Несколько бутылок разного объёма в одной инвентаризации — массив rec.parties:
  *   [{volumeL:0.7, full:1}, {volumeL:0.5, full:1}]
  *   [{volumeL:0.7, weight:1240}, {volumeL:0.5, weight:900}]
+ * Несколько ёмкостей — тоже партии:
+ *   [{kind:'container', container:'3', gross:450}, {kind:'container', container:'7', gross:400}]
  * Тогда «Итого» — сумма партий, а разбивка пишется в «Подсчёт»!V.
  * Старые записи без parties считаются как раньше — один объём на всё.
  *
@@ -2744,6 +3134,21 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     item = inventoryItems_(ss).find(it => it.category === str_(rec.category) && it.name === str_(rec.item));
     if (!item) return { id, status: 'error', error: 'Позиции нет в описи: ' + rec.item };
   }
+
+  // Режим и ёмкости. Режим присылает новый клиент; старый его не знает —
+  // тогда всё считается как раньше, а W остаётся пустой.
+  const mode = inventoryMode_(rec.mode);
+  if (mode === 'упаковка' && item.unit === 'шт') {
+    return { id, status: 'error', error: 'Упаковка не для штучных позиций' };
+  }
+  // Одна ёмкость без массива партий — тоже валидная запись: оборачиваем.
+  if (mode === 'ёмкость' && str_(rec.container) &&
+      !(Array.isArray(rec.parties) && rec.parties.length)) {
+    rec.parties = [{ kind: 'container', container: str_(rec.container), gross: rec.gross }];
+  }
+  const needsContainers = mode === 'ёмкость' || str_(rec.container) ||
+    (Array.isArray(rec.parties) && rec.parties.some(function (p) { return str_(p && p.kind) === 'container'; }));
+  const containers = needsContainers ? containers_(ss) : [];
 
   let full = rec.full === '' || rec.full === null || rec.full === undefined ? 0 : Number(rec.full);
   let openMl = rec.openMl === '' || rec.openMl === null || rec.openMl === undefined ? null : Number(rec.openMl);
@@ -2824,13 +3229,15 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
   let tareCell = weight !== null && tareG > 0 ? tareG : '';
   let densitySourceCell = weight !== null ? densitySource : '';
 
-  // Новый путь: несколько партий разного объёма в одной записи. Старый путь
-  // выше уже посчитал всё по rec.full/openMl/weight/volumeL; здесь заменяем
-  // итог и поля на партии. Нет parties — всё остаётся как раньше.
+  // Новый путь: несколько партий в одной записи. Старый путь выше уже посчитал
+  // всё по rec.full/openMl/weight/volumeL; здесь заменяем итог и поля на партии.
   let partiesText = '';
+  let hadContainer = false;
+  let partiesPrepared = null;
   if (Array.isArray(rec.parties) && rec.parties.length) {
-    const pp = prepareInventoryParties_(item, rec.parties);
+    const pp = prepareInventoryParties_(item, rec.parties, containers);
     if (pp.error) return { id, status: 'error', error: pp.error };
+    partiesPrepared = pp;
     full = pp.full;
     openMl = pp.openMl;
     weight = pp.weight;
@@ -2842,6 +3249,67 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     tareCell = pp.tareCell;
     densitySourceCell = pp.densitySourceCell;
     partiesText = pp.partiesText;
+    hadContainer = pp.hasContainer === true;
+  }
+
+  // «В упаковке»: пачек × нетто. Весы не нужны, бутылочные поля не трогаем.
+  let modeCell = mode;
+  let containerCell = '';
+  let grossCell = '';
+  let containerTareCell = '';
+  let packNetCell = '';
+  let packsCell = '';
+  if (mode === 'упаковка') {
+    const packs = rec.packs === '' || rec.packs === null || rec.packs === undefined
+      ? NaN : Number(rec.packs);
+    if (!(packs >= 0 && packs < 100000)) {
+      return { id, status: 'error', error: 'Некорректное число пачек' };
+    }
+    const netG = item.packNetG > 0 ? item.packNetG : numComma_(rec.packNetG);
+    if (!(netG > 0)) {
+      return {
+        id, status: 'error',
+        error: 'У позиции «' + item.name + '» не заполнено «' + INV_PACK_NET_HEADER +
+          '» в Описи — режим «В упаковке» невозможен',
+      };
+    }
+    let sum = packs * netG;
+    let packDensity = 0;
+    if (item.unit === 'мл') {
+      packDensity = item.density > 0 ? item.density : refDensity_(item);
+      if (!(packDensity > 0)) {
+        return {
+          id, status: 'error',
+          error: 'Нет плотности для ' + item.name + ': упаковка даёт граммы, а позиция в мл. ' +
+            'Впишите «плотность_вручную» в лист «' + SHEETS.tare + '»',
+        };
+      }
+      sum = sum / packDensity;
+    }
+    full = 0; openMl = null; weight = null; volumeMl = 0;
+    total = Math.round(sum * 10) / 10;
+    usedVolumeL = ''; measuredMl = ''; densityCell = ''; tareCell = ''; densitySourceCell = '';
+    partiesText = '';
+    modeCell = 'упаковка';
+    packNetCell = netG;
+    packsCell = packs;
+  }
+
+  // «В ёмкости»: брутто − вес ёмкости. Ёмкость берём из реестра по коду.
+  if (hadContainer) {
+    const pp = partiesPrepared;
+    modeCell = 'ёмкость';
+    containerCell = pp.containerCodes;
+    grossCell = pp.grossTotal;
+    containerTareCell = pp.containerTareTotal;
+    packNetCell = '';
+    packsCell = '';
+    // Бутылочная тара и плотность — в своих столбцах; здесь отдельная ёмкость.
+    tareCell = '';
+    densityCell = '';
+    densitySourceCell = '';
+  } else if (mode === 'ёмкость') {
+    return { id, status: 'error', error: 'Не выбрана ёмкость' };
   }
 
   // Пересчёт: гасим прошлые строки этого сотрудника по этой позиции на этом месте
@@ -2864,18 +3332,22 @@ function saveInventory_(ss, sheet, auth, rec, id, created, received, comment) {
     : comment;
   // Дата | Инвентаризация | Сотрудник | Место | Категория | Вид | Позиция | Полных | Открытая, мл |
   // Открытая, вес г | Итого | Ед. | Актуально | Комментарий | Получено | ID | Объём бутылки, л |
-  // Плотность, г/мл | Источник плотности | Вес тары, г | Объём по весу, мл
-  // Q–V добавлены в конец: все прежние столбцы остаются на своих местах,
+  // Плотность, г/мл | Источник плотности | Вес тары, г | Объём по весу, мл | Партии |
+  // Режим | Ёмкость | Брутто, г | Тара ёмкости, г | Нетто упаковки, г | Пачек
+  // Q–AB добавлены в конец: все прежние столбцы остаются на своих местах,
   // ID по-прежнему в P, формулы «Итога инвентаризации» не ломаются.
   if (str_(sheet.getRange(1, 22).getValue()) !== 'Партии') {
     sheet.getRange(1, 22).setValue('Партии').setFontWeight('bold');
     sheet.setColumnWidth(22, 220);
   }
+  ensureInventoryCountExtra_(sheet);
   addRow_(sheet, [created, "'" + active, auth.name, location, "'" + item.category, item.kind ? "'" + item.kind : '',
     "'" + item.name, full, openMl === null ? '' : openMl, weight === null ? '' : weight,
     total, item.unit, true, invComment, received, "'" + id, usedVolumeL,
-    densityCell, densitySourceCell, tareCell, measuredMl, partiesText]);
-  return { id, status: 'saved', total, volumeL: usedVolumeL === '' ? null : usedVolumeL,
+    densityCell, densitySourceCell, tareCell, measuredMl, partiesText,
+    modeCell, containerCell, grossCell, containerTareCell, packNetCell, packsCell]);
+  return { id, status: 'saved', total: total, mode: modeCell, container: containerCell,
+    volumeL: usedVolumeL === '' ? null : usedVolumeL,
     density: densityCell === '' ? null : densityCell, densitySource: densitySourceCell,
     measuredMl: measuredMl === '' ? null : measuredMl, parties: partiesText };
 }
@@ -3120,7 +3592,7 @@ function setup() {
   // «Сроки хранения» — при первом чтении справочника (ensureShelfLifeSheet_).
   const auto = ['refs', 'refPhotos', 'questions', 'disputes', 'duels', 'ratings', 'quizTries',
     'characters', 'itemCatalog', 'inventory', 'shelfLife', 'facts', 'checklists', 'checklistMarks',
-    'settings', 'stopList', 'stopStock', 'kitchen', 'tare'];
+    'settings', 'stopList', 'stopStock', 'kitchen', 'tare', 'containers'];
   const missing = Object.keys(SHEETS).filter(k => auto.indexOf(k) === -1)
     .map(k => SHEETS[k]).filter(n => !ss.getSheetByName(n));
   if (missing.length) throw new Error('В таблице нет листов: ' + missing.join(', '));
@@ -3239,6 +3711,7 @@ function setupTare() {
       cnt.setColumnWidth(h[0], h[2]);
     });
     if (cnt.getLastRow() >= 2) cnt.getRange(2, 18, cnt.getLastRow() - 1, 4).setNumberFormat('0.###');
+    ensureInventoryCountExtra_(cnt);
   }
   SpreadsheetApp.flush();
 
@@ -3246,6 +3719,65 @@ function setupTare() {
     (cnt ? ' Шапки «Подсчёта» R–V: ' + (added.length ? added.join(', ') : 'уже были') + '.' : '') +
     ' Заполните «Тара»: объём, вес полной и вес пустой — плотность посчитается сама.';
   log_('Тара', 'setupTare: ' + msg);
+  Logger.log(msg);
+  return msg;
+}
+
+/**
+ * РАЗОВАЯ НАСТРОЙКА ЁМКОСТЕЙ — запустить один раз из редактора
+ * (выбрать функцию setupContainers и нажать «Выполнить»).
+ *
+ * Обычно запускать не нужно: пустой лист «Ёмкости» создаётся сам при первом
+ * чтении config, а колонки «Подсчёта» — при первой записи. Здесь лист и
+ * колонки приводятся к схеме принудительно:
+ *   • «Ёмкости» A–I: код | название | тип | вес_г | объём_мл | фото | заметка |
+ *     активен | ID записи;
+ *   • «Опись»!M «нетто_упаковки_г» — вес нетто заводской упаковки;
+ *   • «Подсчёт» W–AB: Режим | Ёмкость | Брутто, г | Тара ёмкости, г |
+ *     Нетто упаковки, г | Пачек.
+ *
+ * Повторный запуск безопасен, данные владельца не перезаписываются.
+ */
+function setupContainers() {
+  const ss = ss_();
+  ensureContainersSheet_(ss);
+  const sh = ss.getSheetByName(SHEETS.containers);
+  const added = [];
+
+  const set = ss.getSheetByName(SHEETS.invList);
+  if (set) {
+    if (str_(set.getRange(1, INV_PACK_NET_COLUMN).getValue()) !== INV_PACK_NET_HEADER) {
+      set.getRange(1, INV_PACK_NET_COLUMN).setValue(INV_PACK_NET_HEADER).setFontWeight('bold');
+      added.push('Опись!M');
+    }
+    try { set.setColumnWidth(INV_PACK_NET_COLUMN, 160); } catch (e) { /* ширина */ }
+    if (set.getLastRow() >= 2) {
+      set.getRange(2, INV_PACK_NET_COLUMN, set.getLastRow() - 1, 1).setNumberFormat('0.###');
+    }
+    try {
+      set.getRange(2, INV_PACK_NET_COLUMN, Math.max(1, set.getMaxRows() - 1), 1).setDataValidation(
+        SpreadsheetApp.newDataValidation().requireNumberBetween(0, 100000)
+          .setAllowInvalid(false).setHelpText('нетто одной упаковки (пачки), г').build());
+    } catch (e) { log_('Ёмкости', 'проверка M не поставлена: ' + e); }
+  }
+
+  const cnt = ss.getSheetByName(SHEETS.invCounts);
+  if (cnt) {
+    INV_COUNT_EXTRA.forEach(function (h) {
+      if (str_(cnt.getRange(1, h.col).getValue()) !== h.head) added.push('Подсчёт!' + h.head);
+    });
+    ensureInventoryCountExtra_(cnt);
+    if (cnt.getLastRow() >= 2) {
+      cnt.getRange(2, 23, cnt.getLastRow() - 1, 4).setNumberFormat('0.###');
+      cnt.getRange(2, 28, cnt.getLastRow() - 1, 1).setNumberFormat('0.###');
+    }
+  }
+  SpreadsheetApp.flush();
+
+  const msg = 'Готово. Лист «' + SHEETS.containers + '»: ' + CONTAINER_HEADERS.join(' | ') + '. ' +
+    (added.length ? 'Добавлены: ' + added.join(', ') + '.' : 'Шапки уже были.') +
+    ' Заполните ёмкости: номер на стикере, тип и вес пустой.';
+  log_('Ёмкости', 'setupContainers: ' + msg);
   Logger.log(msg);
   return msg;
 }

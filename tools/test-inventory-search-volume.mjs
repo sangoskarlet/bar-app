@@ -374,8 +374,12 @@ async function main() {
     await waitFor('document.querySelector(".screen h1") && document.querySelector(".screen h1").textContent.includes("Тоник")',
       15000, 'подсчёт тоника');
     s = await readScreen();
-    // Объёмов нет вообще: ни «Бутылками», ни «По весу», и нет пустого переключателя.
-    assert(s.modeChips.length === 0, 'без объёма нет лишних способов: ' + JSON.stringify(s.modeChips));
+    // Объёмов нет: нет «Бутылками» и «По весу», но есть «В мл» (россыпь)
+    // и «В ёмкости» — реестр ёмкостей общий для всех позиций.
+    const noVolModes = s.modeChips.map(c => c.text);
+    assert(noVolModes.includes('В мл') && noVolModes.includes('В ёмкости') &&
+      !noVolModes.includes('Бутылками') && !noVolModes.includes('По весу'),
+      'без объёма: только «В мл» и «В ёмкости»: ' + JSON.stringify(noVolModes));
     assert(s.volChips.length === 0, 'пустого переключателя объёма нет: ' + JSON.stringify(s.volChips));
     assert(/объём не задан/i.test(norm(s.body)), 'написано «объём не задан»: ' + norm(s.body).slice(0, 180));
     assert(!s.labels.includes('Полных (закрытых)'), 'нет полей полных бутылок');

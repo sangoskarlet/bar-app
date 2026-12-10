@@ -26,7 +26,7 @@ import { voiceSupported, listenOnce, voiceErrorText, parseInventoryPhrase, confi
 import { icon } from './icons.js';
 import { splitPair, displayGrams, pairSumOk } from './pair-calc.js';
 import {
-  buildLabel, labelDataUrl, labelFileName, canShareFiles, shareLabel, saveLabel, printLabel,
+  buildLabel, buildContainerLabel, labelDataUrl, labelFileName, canShareFiles, shareLabel, saveLabel, printLabel,
 } from './label.js';
 
 const app = document.getElementById('app');
@@ -176,7 +176,7 @@ function screenFeature(screen, args) {
   if (screen === screenChecklists || screen === screenChecklistRun || screen === screenChecklistDone) return 'checklists';
   if (screen === screenTtkList || screen === screenTtkCard) return 'ttk';
   if (screen === screenInventory || screen === screenInvItems || screen === screenInvCount ||
-      screen === screenInvCustom) return 'inventory';
+      screen === screenInvCustom || screen === screenContainers) return 'inventory';
   if (screen === screenQuizStart || screen === screenQuizQuestion || screen === screenQuizResult) return 'quiz';
   if (screen === screenDuelStart || screen === screenDuelWait || screen === screenDuelBattle ||
       screen === screenDuelResult) return 'duel';
@@ -2953,6 +2953,581 @@ function screenTtkCard(t) {
 //  Экран 3: ввод количества, объёма закрытой бутылки и остатка.
 // =====================================================================
 
+// =====================================================================
+//  ЁМКОСТИ (ТАРА): РЕЕСТР, ВЫБОР В ПОДСЧЁТЕ, ЭТИКЕТКА С НОМЕРОМ
+//
+//  Владелец: чай лежит и в заводских пакетах, и в пересыпанных банках.
+//  Банки разной формы и веса, поэтому тара привязана к ЁМКОСТИ, а не к
+//  позиции: у каждой банки свой номер на стикере и свой вес пустой.
+//
+//  Данные — лист «Ёмкости» (читает сервер, приложение не пишет в таблицу
+//  напрямую): код | название | тип | вес_г | объём_мл | фото | заметка | активен.
+//  Код не блокируем: при дубле подсвечиваем, а в подсчёте берём ПЕРВУЮ
+//  активную запись с этим кодом.
+//
+//  История: какие ёмкости уже брали для этой позиции и что выбирали недавно.
+//  Храним на телефоне (IndexedDB) + выводим из своих записей подсчёта —
+//  поэтому «недавние» работают и офлайн.
+// =====================================================================
+
+const CONTAINER_HISTORY_KEY = 'containerHistory';
+const CONTAINER_RECENT_MAX = 10;
+const CONTAINER_TYPES_DEFAULT = ['банка', 'гастро 1/6', 'контейнер', 'пакет'];
+
+/** Код ёмкости как ключ: строка, без пробелов и регистра. */
+function containerCodeKey(c) {
+  const raw = c && typeof c === 'object' ? c.code : c;
+  return String(raw === null || raw === undefined ? '' : raw).trim().toLowerCase();
+}
+
+/** «банка №3» — короткая подпись для строки итога. */
+function containerShort(c) {
+  if (!c) return 'ёмкость';
+  return `${c.type || 'ёмкость'} №${c.code}`;
+}
+
+/** «320 г» или «вес не задан». */
+function containerWeightText(c) {
+  return c && Number(c.weightG) > 0 ? `${fmtNum(c.weightG)} г` : 'вес не задан';
+}
+
+/** Порядок в списке: числовые коды по возрастанию, потом текстовые. */
+function containerSort(a, b) {
+  const na = parseInt(String(a.code), 10), nb = parseInt(String(b.code), 10);
+  const aNum = isFinite(na) && String(na) === String(a.code).trim();
+  const bNum = isFinite(nb) && String(nb) === String(b.code).trim();
+  if (aNum && bNum && na !== nb) return na - nb;
+  if (aNum !== bNum) return aNum ? -1 : 1;
+  return String(a.code).localeCompare(String(b.code), 'ru');
+}
+
+/** Запись очереди/истории → объект ёмкости. */
+function containerFromRecord(r) {
+  return {
+    code: String(r.code || '').trim(),
+    name: String(r.containerName || r.label || '').trim(),
+    type: String(r.containerType || '').trim(),
+    weightG: Number(r.weightG) > 0 ? Number(r.weightG) : 0,
+    volumeMl: Number(r.volumeMl) > 0 ? Number(r.volumeMl) : 0,
+    photo: String(r.photo || '').trim(),
+    note: String(r.note || '').trim(),
+    active: r.active !== false,
+    id: r.id || '',
+    local: true,
+  };
+}
+
+/**
+ * Все ёмкости: из справочника + только что добавленные на этом телефоне
+ * (очередь и отправленные). Так «Новая ёмкость» видна сразу, даже офлайн.
+ */
+async function containersAll() {
+  const base = ((config && config.containers) || []).map(c => ({ ...c }));
+  const seen = new Set(base.map(c => c.id).filter(Boolean));
+  const extra = [];
+  const add = r => {
+    if (!r || r.type !== 'container' || !r.code) return;
+    if (r.id && seen.has(r.id)) return;
+    if (r.id) seen.add(r.id);
+    extra.push(containerFromRecord(r));
+  };
+  [...await listQueue(), ...await listSent()].forEach(add);
+  return base.concat(extra);
+}
+
+/**
+ * Ёмкости для выбора: только активные, по одной на код — ПЕРВАЯ активная.
+ * Дубли в реестре показываем отдельно (containerFlags).
+ */
+function containerPickable(list) {
+  const seen = new Set();
+  const out = [];
+  (list || []).forEach(c => {
+    if (!c || c.active === false) return;
+    const key = containerCodeKey(c);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(c);
+  });
+  return out.sort(containerSort);
+}
+
+/** Первая активная ёмкость по коду (null — нет). */
+function containerByCodeFor(list, code) {
+  const key = containerCodeKey(code);
+  if (!key) return null;
+  return (list || []).find(c => c.active !== false && containerCodeKey(c) === key) || null;
+}
+
+/** Какие строки реестра повторяют код: dup=true у второй и следующих. */
+function containerFlags(list) {
+  const seen = new Set();
+  return (list || []).map(c => {
+    const key = containerCodeKey(c);
+    const dup = !!key && seen.has(key);
+    if (key) seen.add(key);
+    return { ...c, dup };
+  });
+}
+
+/** Следующий номер: максимум числовых кодов + 1 (нет чисел — 1). */
+function nextContainerCode(list) {
+  let max = 0;
+  (list || []).forEach(c => {
+    const n = parseInt(String(c.code), 10);
+    if (isFinite(n) && String(n) === String(c.code).trim()) max = Math.max(max, n);
+  });
+  return String(max + 1);
+}
+
+/** Ключ позиции для истории ёмкостей. */
+function containerItemKey(item) {
+  return nameKey(item.category) + '|' + nameKey(item.name);
+}
+
+/** Запомнить, что для позиции взяли ёмкость с этим кодом. */
+async function rememberContainer(item, code) {
+  const key = containerCodeKey(code);
+  if (!key) return;
+  const hist = (await db.get('kv', CONTAINER_HISTORY_KEY)) || {};
+  const recent = Array.isArray(hist.recent) ? hist.recent : [];
+  const byItem = hist.byItem && typeof hist.byItem === 'object' ? hist.byItem : {};
+  const ik = containerItemKey(item);
+  hist.recent = [key, ...recent.filter(x => x !== key)].slice(0, CONTAINER_RECENT_MAX);
+  hist.byItem = byItem;
+  byItem[ik] = [key, ...((byItem[ik] || []).filter(x => x !== key))].slice(0, CONTAINER_RECENT_MAX);
+  await db.put('kv', hist, CONTAINER_HISTORY_KEY);
+}
+
+/**
+ * История ёмкостей: forItem — для этой позиции (сначала «свои» записи
+ * подсчёта, потом сохранённая история), recent — что брали последним.
+ * Коды — в порядке «сначала свежие».
+ */
+async function containerHistoryFor(item) {
+  const hist = (await db.get('kv', CONTAINER_HISTORY_KEY)) || {};
+  const ik = containerItemKey(item);
+  const forItem = [...((hist.byItem || {})[ik] || [])];
+  const records = [...await listQueue(), ...await listSent()]
+    .filter(r => r.type === 'inventory' && r.item === item.name && r.category === item.category)
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  for (const r of records) {
+    for (const p of r.parties || []) {
+      if (p && p.kind === 'container' && p.container) {
+        const key = containerCodeKey(p.container);
+        if (key && !forItem.includes(key)) forItem.push(key);
+      }
+    }
+  }
+  return {
+    forItem: forItem.slice(0, 10),
+    recent: (Array.isArray(hist.recent) ? hist.recent : []).slice(0, CONTAINER_RECENT_MAX),
+  };
+}
+
+/** Нетто по ёмкости: (брутто − вес). Ошибки — словами, без подстановки нуля. */
+function containerNetCalc(item, c, grossText) {
+  if (!c) return { has: false, error: 'Выберите ёмкость' };
+  const tare = Number(c.weightG) > 0 ? Number(c.weightG) : 0;
+  if (!(tare > 0)) {
+    return { has: false, error: `У ёмкости №${c.code} не задан вес пустой — вычитать нечего`, tare: 0 };
+  }
+  if (grossText === '' || grossText === null || grossText === undefined) {
+    return { has: false, error: '', tare };
+  }
+  const gross = parseQty(grossText);
+  if (!isFinite(gross)) return { has: true, error: 'Впишите вес числом', tare, gross: null };
+  if (!(gross > tare)) {
+    return { has: true, error: 'Брутто меньше веса ёмкости — больше похоже на пустую ёмкость', tare, gross };
+  }
+  const netG = Math.round((gross - tare) * 10) / 10;
+  let net = netG, density = 0;
+  if (item.unit === 'мл') {
+    density = Number(item.density) > 0 ? Number(item.density) : 0;
+    if (!(density > 0)) {
+      return {
+        has: true, error: 'Нет плотности: ёмкость даёт граммы, а позиция в мл — впишите «плотность_вручную» в «Тару»',
+        tare, gross, netG,
+      };
+    }
+    net = Math.round((netG / density) * 10) / 10;
+  }
+  return { has: true, error: '', tare, gross, netG, net, density };
+}
+
+/** Сколько нетто даст запись «В упаковке». */
+function packNetCalc(item, packsText) {
+  const netG = Number(item.packNetG) > 0 ? Number(item.packNetG) : 0;
+  if (!(netG > 0)) return { has: false, error: 'У позиции не заполнено «нетто_упаковки_г»' };
+  if (packsText === '' || packsText === null || packsText === undefined) {
+    return { has: false, error: '', netG };
+  }
+  const packs = parseQty(packsText);
+  if (!isFinite(packs)) return { has: true, error: 'Впишите число пачек', netG };
+  if (item.unit === 'мл') {
+    const d = Number(item.density) || 0;
+    if (!(d > 0)) {
+      return {
+        has: true, packs, netG, net: null,
+        error: 'Нет плотности: упаковка даёт граммы, а позиция в мл — впишите «плотность_вручную» в «Тару»',
+      };
+    }
+    return { has: true, error: '', packs, netG, net: Math.round((packs * netG / d) * 10) / 10 };
+  }
+  return { has: true, error: '', packs, netG, net: Math.round(packs * netG * 10) / 10 };
+}
+
+// ---------------------------------------------------------------------
+//  Экран «Ёмкости»: реестр, поиск/фильтр, этикетки, новая ёмкость
+// ---------------------------------------------------------------------
+function screenContainers() {
+  const root = h('main', { class: 'screen' }, header('Ёмкости'));
+  if (!config || !Array.isArray(config.containers)) {
+    root.append(
+      h('p', { class: 'hint' }, 'Реестр ёмкостей появится после обновления приложения: сервер пока не отдаёт лист «Ёмкости».'),
+      h('button', { class: 'secondary', onclick: async () => { await loadConfig(); resetTo(screenHome); go(screenContainers); } }, 'Обновить'),
+    );
+    return root;
+  }
+  const body = h('div', {});
+  const search = h('input', {
+    type: 'search', class: 'search', autocomplete: 'off',
+    placeholder: 'Поиск: номер, название или тип',
+  });
+  const typeBox = h('div', { class: 'chips cont-types' });
+  const top = h('div', { class: 'cont-top' });
+  let query = '';
+  let type = '';
+  let showOff = false;
+
+  async function refreshFromServer() {
+    try {
+      const res = await apiGet({ action: 'containers' });
+      if (Array.isArray(res.containers)) {
+        config.containers = res.containers;
+        await db.put('kv', config, 'config');
+        draw();
+      }
+    } catch (e) { /* нет сети — остаёмся на том, что на телефоне */ }
+  }
+
+  async function draw() {
+    const all = await containersAll();
+    const rows = containerFlags(all);
+    const active = rows.filter(c => c.active !== false);
+    const types = [...new Set(active.map(c => c.type).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
+    typeBox.replaceChildren(
+      h('button', { class: 'chip' + (type === '' ? ' on' : ''), onclick: () => { type = ''; draw(); } }, 'Все'),
+      ...types.map(t => h('button', {
+        class: 'chip' + (type === t ? ' on' : ''),
+        onclick: () => { type = t; draw(); },
+      }, t)),
+    );
+    const q = nameKey(query);
+    const list = rows.filter(c => {
+      if (!showOff && c.active === false) return false;
+      if (q && !(nameKey(c.code).includes(q) || nameKey(c.name).includes(q) || nameKey(c.type).includes(q))) return false;
+      if (type && c.type !== type) return false;
+      return true;
+    }).sort((a, b) => containerSort(a, b) || (a.dup === b.dup ? 0 : (a.dup ? 1 : -1)));
+    const off = rows.filter(c => c.active === false).length;
+    const dupCodes = new Set(rows.filter(c => c.dup).map(c => containerCodeKey(c)));
+
+    const kids = [];
+    if (!rows.length) {
+      kids.push(h('p', { class: 'hint left' },
+        'Ёмкостей пока нет. Нажмите «Новая ёмкость» — или заполните лист «Ёмкости» в таблице.'));
+    } else if (!list.length) {
+      kids.push(h('p', { class: 'hint left' }, 'Ничего не найдено — проверьте номер или тип.'));
+    } else {
+      kids.push(...list.map(c => containerRegistryRow(c)));
+    }
+    if (dupCodes.size) {
+      kids.push(h('p', { class: 'cont-note warn' },
+        `Номер повторяется: ${[...dupCodes].join(', ')}. В подсчёте берётся первая активная запись — подсвеченные строки проверьте в таблице.`));
+    }
+    if (off) {
+      kids.push(h('button', {
+        class: 'secondary cont-off-toggle',
+        onclick: () => { showOff = !showOff; draw(); },
+      }, showOff ? `Скрыть выключенные (${off})` : `Показать выключенные (${off})`));
+    }
+    body.replaceChildren(...kids);
+  }
+
+  function containerRegistryRow(c) {
+    const warn = !(Number(c.weightG) > 0);
+    return h('div', {
+      class: 'row cont-row' + (c.dup ? ' cont-dup' : '') + (c.active === false ? ' cont-off' : ''),
+    },
+      h('span', { class: 'cont-code' }, String(c.code)),
+      h('div', { class: 'cont-text' },
+        h('span', { class: 'cont-name' }, c.name || `ёмкость №${c.code}`),
+        h('span', { class: 'cont-meta' },
+          [c.type, containerWeightText(c), c.volumeMl > 0 ? `${fmtNum(c.volumeMl)} мл` : '']
+            .filter(Boolean).join(' · ')),
+        c.dup ? h('span', { class: 'cont-dup-note' }, 'код повторяется — в подсчёте первая строка') : null,
+        c.active === false ? h('span', { class: 'cont-dup-note' }, 'выключена') : null,
+        c.note ? h('span', { class: 'cont-note-line' }, c.note) : null,
+        warn ? h('span', { class: 'cont-dup-note bad' }, 'вес не задан — вычитание не работает') : null),
+      c.photo ? h('img', { class: 'cont-photo', src: c.photo, alt: '', loading: 'lazy',
+        onerror: e => { e.target.classList.add('hidden'); } }) : null,
+      h('button', { class: 'secondary cont-label-btn', onclick: () => openContainerLabel(c) }, 'Этикетка'),
+    );
+  }
+
+  top.append(
+    h('button', { class: 'primary', onclick: async () => {
+      const list = await containersAll();
+      openContainerQuickAdd({
+        item: null,
+        list,
+        onCreated: () => { draw(); refreshFromServer(); },
+      });
+    } }, 'Новая ёмкость'),
+    search,
+  );
+  root.append(
+    h('p', { class: 'hint left' },
+      'Номер на стикере — главное: по нему выбирают ёмкость в подсчёте. Вес — пустой ёмкости, разовый замер.'),
+    top, typeBox, body,
+  );
+  search.addEventListener('input', () => { query = search.value; draw(); });
+  draw();
+  refreshFromServer();
+  return root;
+}
+
+// ---------------------------------------------------------------------
+//  Выбор ёмкости в подсчёте: недавние, для этой позиции, поиск и тип
+// ---------------------------------------------------------------------
+async function openContainerPicker({ item, onPick }) {
+  const overlay = h('div', { class: 'overlay' });
+  const close = () => overlay.remove();
+  const all = await containersAll();
+  const hist = await containerHistoryFor(item);
+  const pickable = containerPickable(all);
+  let query = '';
+  let type = '';
+  const body = h('div', { class: 'picker-list' });
+  const search = h('input', { type: 'search', class: 'search', placeholder: 'Номер, название или тип', autocomplete: 'off' });
+  const typeBox = h('div', { class: 'chips cont-types cont-types-picker' });
+
+  const title = h('p', { class: 'label' }, item ? `Ёмкость для «${item.name}»` : 'Ёмкость');
+
+  function pick(c) {
+    rememberContainer(item, c.code);
+    close();
+    onPick(c);
+  }
+
+  function row(c, badge) {
+    const noWeight = !(Number(c.weightG) > 0);
+    return h('button', { class: 'row cont-pick' + (noWeight ? ' cont-pick-noweight' : ''), onclick: () => pick(c) },
+      h('span', { class: 'cont-code' }, String(c.code)),
+      h('span', { class: 'row-main' },
+        h('span', { class: 'row-title' }, c.name || `ёмкость №${c.code}`),
+        h('span', { class: 'row-sub' },
+          [c.type, containerWeightText(c), badge].filter(Boolean).join(' · ')),
+        noWeight ? h('span', { class: 'cont-pick-warn' }, 'вес не задан — вычитание не сработает') : null),
+      h('span', { class: 'cont-chev' }, '›'));
+  }
+
+  function draw() {
+    const types = [...new Set(pickable.map(c => c.type).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ru'));
+    typeBox.replaceChildren(
+      h('button', { class: 'chip' + (type === '' ? ' on' : ''), onclick: () => { type = ''; draw(); } }, 'Все'),
+      ...types.map(t => h('button', {
+        class: 'chip' + (type === t ? ' on' : ''),
+        onclick: () => { type = t; draw(); },
+      }, t)),
+    );
+    const q = nameKey(query);
+    const match = c => {
+      if (type && c.type !== type) return false;
+      if (!q) return true;
+      return nameKey(c.code).includes(q) || nameKey(c.name).includes(q) || nameKey(c.type).includes(q);
+    };
+    const byCode = list => list.map(code => pickable.find(c => containerCodeKey(c) === containerCodeKey(code)))
+      .filter(Boolean);
+    const forItem = byCode(hist.forItem).filter(match);
+    const forItemKeys = new Set(forItem.map(containerCodeKey));
+    const recent = byCode(hist.recent).filter(c => !forItemKeys.has(containerCodeKey(c))).filter(match);
+    const recentKeys = new Set(recent.map(containerCodeKey));
+    const rest = pickable.filter(c => !forItemKeys.has(containerCodeKey(c)) &&
+      !recentKeys.has(containerCodeKey(c)) && match(c));
+    const kids = [];
+    if (!pickable.length) {
+      kids.push(h('p', { class: 'hint left' },
+        'Ёмкостей пока нет. Добавьте первую — это три поля: номер, тип и вес.'));
+    } else {
+      if (forItem.length) {
+        kids.push(h('p', { class: 'group' }, 'Для этой позиции'), ...forItem.map(c => row(c, 'уже брали')));
+      }
+      if (recent.length) {
+        kids.push(h('p', { class: 'group' }, 'Недавние'), ...recent.map(c => row(c, 'недавно')));
+      }
+      if (rest.length) {
+        kids.push(h('p', { class: 'group' }, 'Все ёмкости'));
+        kids.push(...rest.map(c => row(c)));
+      }
+      if (!kids.length) kids.push(h('p', { class: 'hint left' }, 'Ничего не найдено — проверьте номер или тип.'));
+    }
+    body.replaceChildren(...kids);
+  }
+
+  const newBtn = h('button', { class: 'primary cont-new-inline', onclick: () => {
+    openContainerQuickAdd({
+      item,
+      list: all,
+      onCreated: c => { close(); onPick(c); },
+    });
+  } }, '+ Новая ёмкость');
+
+  const sheet = h('div', { class: 'sheet' },
+    h('div', { class: 'sheet-head' }, title, h('button', { class: 'x', onclick: close }, '✕')),
+    h('div', { class: 'cont-picker-top' }, search, typeBox, newBtn),
+    body);
+  overlay.append(sheet);
+  document.body.append(overlay);
+  search.addEventListener('input', () => { query = search.value; draw(); });
+  draw();
+}
+
+// ---------------------------------------------------------------------
+//  Быстрое добавление ёмкости: номер, тип, вес — не больше трёх полей
+// ---------------------------------------------------------------------
+function openContainerQuickAdd({ item, list, onCreated }) {
+  const overlay = h('div', { class: 'overlay' });
+  const close = () => overlay.remove();
+  const existingTypes = [...new Set((list || []).map(c => c.type).filter(Boolean))];
+  const types = [...new Set([...CONTAINER_TYPES_DEFAULT, ...existingTypes])];
+  const codeInput = h('input', {
+    type: 'text', inputmode: 'numeric', class: 'cont-code-input', maxlength: '20',
+    placeholder: 'номер', value: nextContainerCode(list),
+  });
+  const typeInput = h('input', {
+    type: 'text', class: 'cont-type-input', maxlength: '60', list: 'container-types',
+    placeholder: 'тип: банка, гастро 1/6, контейнер, пакет',
+    value: existingTypes[0] || CONTAINER_TYPES_DEFAULT[0],
+  });
+  const datalist = h('datalist', { id: 'container-types' }, ...types.map(t => h('option', { value: t })));
+  const weightInput = h('input', {
+    type: 'text', inputmode: 'decimal', class: 'cont-weight-input', placeholder: 'вес пустой, г',
+  });
+  const dupNote = h('p', { class: 'cont-quick-note' });
+  const saveBtn = h('button', { class: 'primary' }, 'Сохранить и выбрать');
+
+  function checkDup() {
+    const code = codeInput.value.trim();
+    const same = (list || []).filter(c => containerCodeKey(c) === containerCodeKey(code));
+    if (!code) {
+      dupNote.textContent = '';
+      return;
+    }
+    dupNote.textContent = same.length
+      ? `Номер «${code}» уже есть. Сохраним — в подсчёте возьмётся первая запись, новую выделим в реестре.`
+      : '';
+    dupNote.className = 'cont-quick-note' + (same.length ? ' warn' : '');
+  }
+  codeInput.addEventListener('input', checkDup);
+  checkDup();
+
+  saveBtn.addEventListener('click', async () => {
+    const code = codeInput.value.trim();
+    const type = typeInput.value.trim();
+    if (!code) { codeInput.focus(); return toast('Впишите номер ёмкости', 'bad'); }
+    const weightRaw = weightInput.value.trim();
+    const weightG = weightRaw === '' ? 0 : parseQty(weightRaw);
+    if (weightRaw !== '' && !isFinite(weightG)) {
+      weightInput.focus();
+      return toast('Вес — число в граммах', 'bad');
+    }
+    const name = `${type || 'ёмкость'} №${code}`;
+    saveBtn.disabled = true;
+    try {
+      const rec = await enqueue({
+        type: 'container', name: session.name, pin: session.pin,
+        code, containerName: name, containerType: type, weightG,
+        active: true,
+      });
+      const created = { code, name, type, weightG, volumeMl: 0, photo: '', note: '', active: true, id: rec.id, local: true };
+      if (item) await rememberContainer(item, code);
+      close();
+      toast(weightG > 0 ? `Ёмкость №${code} добавлена` : `Ёмкость №${code} добавлена без веса`);
+      if (onCreated) onCreated(created);
+    } catch (e) {
+      saveBtn.disabled = false;
+      toast('Не удалось сохранить ёмкость', 'bad');
+    }
+  });
+
+  overlay.append(h('div', { class: 'sheet short cont-quick' },
+    h('div', { class: 'sheet-head' },
+      h('p', { class: 'label' }, item ? `Новая ёмкость для «${item.name}»` : 'Новая ёмкость'),
+      h('button', { class: 'x', onclick: close }, '✕')),
+    h('p', { class: 'hint left' }, 'Три поля: номер на стикере, тип и вес пустой. Вес можно вписать позже — тогда вычитание не работает.'),
+    h('div', { class: 'cont-quick-grid' },
+      h('label', { class: 'cont-quick-field' }, h('span', { class: 'label' }, 'Номер'), codeInput),
+      h('label', { class: 'cont-quick-field' }, h('span', { class: 'label' }, 'Тип'), typeInput),
+      h('label', { class: 'cont-quick-field' }, h('span', { class: 'label' }, 'Вес пустой, г'), weightInput)),
+    datalist, dupNote, saveBtn,
+  ));
+  document.body.append(overlay);
+  setTimeout(() => weightInput.focus(), 50);
+}
+
+// ---------------------------------------------------------------------
+//  Этикетка ёмкости: крупный номер, тип мелким шрифтом
+//  Тот же путь печати, что у этикетки заготовки: PNG → «Поделиться» →
+//  Label Expert / «Сохранить в Фото»; «Ещё» → PDF 30 × 20.
+// ---------------------------------------------------------------------
+function openContainerLabel(c) {
+  const info = buildContainerLabel({ code: c.code, type: c.type, name: c.name });
+  const overlay = h('div', { class: 'overlay' });
+  const close = () => overlay.remove();
+  const preview = h('img', { class: 'label-preview', alt: `Этикетка ёмкости №${c.code}`, src: labelDataUrl(info.canvas) });
+  const ios = isIOSLike();
+  const shareOk = canShareFiles();
+  const fileName = `emkost-${String(c.code).replace(/[^\w.-]+/g, '')}-30x20`;
+
+  async function onShare() {
+    const res = await shareLabel(info.canvas, fileName + '.png', 'png', { filesOnly: ios });
+    if (!res.ok && res.error !== 'Отменено') toast(res.error, 'bad');
+  }
+  async function onDownload(format) {
+    try {
+      await saveLabel(info.canvas, `${fileName}.${format}`, format);
+      toast(format === 'jpg' ? 'JPG сохраняется в загрузки' : 'PNG сохраняется в загрузки');
+    } catch (e) { toast('Не удалось сохранить файл', 'bad'); }
+  }
+  async function onPdf() { await printLabel(info.canvas); }
+
+  const buttons = h('div', { class: 'label-btns' },
+    shareOk ? h('button', { class: 'primary wide', onclick: onShare }, shareButtonText()) : null,
+    h('button', { class: 'secondary', onclick: () => onDownload('png') }, 'Сохранить PNG'),
+    h('button', { class: 'secondary', onclick: () => onDownload('jpg') }, 'Сохранить JPG'),
+  );
+  const howto = h('p', { class: 'label-howto' },
+    ios
+      ? h('span', { class: 'line' }, 'Печатать через Label Expert: «Сохранить в Фото» → «Сохранить изображение» → Label Expert → Image Print → 30×20, Original.')
+      : h('span', { class: 'line' }, 'Печатать через Label Expert: Поделиться → Label Expert → Image Print → 30×20, Original.'),
+    h('span', { class: 'line' }, 'На этой этикетке — только номер и тип: их видно на банке с любого расстояния.'));
+  const more = h('details', { class: 'label-more' },
+    h('summary', {}, 'Ещё'),
+    h('button', { class: 'secondary', onclick: onPdf }, 'PDF (30 × 20 мм)'),
+    h('p', { class: 'label-hint' }, 'Для офисного принтера или PDF.'));
+  const box = h('div', { class: 'label-box cont-label-box' },
+    h('div', { class: 'label-frame' }, preview),
+    h('p', { class: 'label-note' }, `Ёмкость №${c.code}${c.name ? ' · ' + c.name : ''}${c.type ? ' · ' + c.type : ''}`),
+    buttons, howto, more);
+  overlay.append(h('div', { class: 'sheet short cont-label-sheet' },
+    h('div', { class: 'sheet-head' }, h('p', { class: 'label' }, `Этикетка ёмкости №${c.code}`),
+      h('button', { class: 'x', onclick: close }, '✕')),
+    box));
+  document.body.append(overlay);
+}
+
 /**
  * Подсчёт итога — та же формула, что на сервере (сервер всё равно пересчитает сам).
  * volumeMl — выбранный объём закрытой бутылки в мл; null — берём объём из Описи.
@@ -3013,11 +3588,31 @@ function invTareVariant(item, volumeMl) {
   return pickTareVariant(item && item.tareVariants, volumeMl);
 }
 
-/** Итог записи инвентаризации: с партиями — сумма партий, иначе как раньше. */
+/** Итог записи инвентаризации: упаковка, партии ёмкостей/бутылок, иначе как раньше. */
 function invRecordTotal(item, r) {
+  // «В упаковке»: пачек × нетто. Нетто запоминаем в записи, но если её нет —
+  // берём из Описи (старая запись/другой телефон).
+  const packs = Number(r.packs);
+  const recNetG = Number(r.packNetG);
+  const packNetG = recNetG > 0 ? recNetG : (Number(item.packNetG) > 0 ? Number(item.packNetG) : 0);
+  if ((r.mode === 'упаковка' || (isFinite(packs) && packNetG > 0)) && isFinite(packs) && packNetG > 0) {
+    let total = packs * packNetG;
+    if (item.unit === 'мл') {
+      const d = Number(item.density) || 0;
+      if (!(d > 0)) return 0;
+      total = total / d;
+    }
+    return Math.round(total * 10) / 10;
+  }
+
   if (Array.isArray(r.parties) && r.parties.length) {
     let total = 0;
     for (const p of r.parties) {
+      if (p && p.kind === 'container') {
+        const net = Number(p.net);
+        total += isFinite(net) ? net : Math.max(0, (Number(p.gross) || 0) - (Number(p.tare) || 0));
+        continue;
+      }
       const ml = p.volumeL > 0 ? Math.round(Number(p.volumeL) * 1000)
         : (item.bottleL > 0 ? Math.round(item.bottleL * 1000) : (item.volume || 0));
       if (p.weight !== null && p.weight !== undefined) {
@@ -3031,6 +3626,20 @@ function invRecordTotal(item, r) {
     }
     return Math.round(total * 10) / 10;
   }
+
+  // Одна ёмкость без массива партий (старая/ручная запись): вес из реестра.
+  if (r.mode === 'ёмкость' && r.container) {
+    const c = containerByCodeFor((config && config.containers) || [], r.container);
+    if (c && Number(c.weightG) > 0 && Number(r.gross) > Number(c.weightG)) {
+      const netG = Number(r.gross) - Number(c.weightG);
+      if (item.unit === 'мл') {
+        const d = Number(item.density) || 0;
+        return d > 0 ? Math.round((netG / d) * 10) / 10 : 0;
+      }
+      return Math.round(netG * 10) / 10;
+    }
+  }
+
   const v = r.volumeL !== null && r.volumeL !== undefined && r.volumeL !== ''
     ? Number(r.volumeL) * 1000 : null;
   const tv = v !== null ? invTareVariant(item, v) : null;
@@ -3043,6 +3652,9 @@ function invRecordTotal(item, r) {
 function invPartiesText(r) {
   if (!Array.isArray(r.parties) || !r.parties.length) return '';
   return r.parties.map(p => {
+    if (p && p.kind === 'container') {
+      return `№${p.container}: ${fmtNum(p.gross)} − ${fmtNum(p.tare)} = ${fmtNum(p.net)} ${r.unit || 'г'}`;
+    }
     const vol = p.volumeL > 0 ? String(Number(p.volumeL)).replace('.', ',') + ' л' : 'любой';
     if (p.kind === 'weight') return `${vol} × ${fmtNum(p.ml)} мл`;
     let s = `${vol} × ${fmtNum(p.full || 0)}`;
@@ -3060,8 +3672,20 @@ function volumeText(litres) {
 
 function invSummary(r) {
   if (r.category === 'Нет в описи') return `нет в описи, ${r.unit === 'шт' ? r.full : r.openMl} ${r.unit}`;
+  // «В упаковке»: пачек × нетто.
+  if (r.mode === 'упаковка' && r.packs !== null && r.packs !== undefined && r.packs !== '') {
+    return `упаковка: ${fmtNum(r.packs)} × ${fmtNum(r.packNetG || 0)} г`;
+  }
+  // «В ёмкости»: номер, брутто, тара и нетто — видно, откуда цифра.
+  if (r.mode === 'ёмкость' || (Array.isArray(r.parties) && r.parties.some(p => p && p.kind === 'container'))) {
+    return `ёмкости: ${invPartiesText(r)}`;
+  }
   if (Array.isArray(r.parties) && r.parties.length) {
     return `партии: ${invPartiesText(r)}`;
+  }
+  // «Россыпью»: вес/объём как есть, без вычитания тары.
+  if (r.mode === 'россыпь' || (r.mode === 'мл' && r.unit === 'г')) {
+    return `россыпью ${fmtNum(r.openMl ?? 0)} ${r.unit}`;
   }
   // Запись «по весу»: полных 0, зато есть вес и плотность — показываем их.
   if (r.weight !== null && r.weight !== undefined &&
@@ -3323,8 +3947,16 @@ function screenInvCustom(prefill = {}) {
 function screenInventory() {
   const inv = config.inventory || { active: '', locations: [], items: [] };
   const root = h('main', { class: 'screen' }, header('Инвентаризация'));
+  // Реестр ёмкостей показываем только если бэкенд его отдаёт: со старым
+  // бэкендом кнопка вела бы к пустому экрану и отклонённым записям.
+  const containersBtn = Array.isArray(config.containers) ? h('button', {
+    class: 'secondary inv-containers-btn',
+    onclick: () => go(screenContainers),
+  }, 'Ёмкости · реестр и этикетки') : null;
   if (!inv.active) {
-    root.append(h('p', { class: 'hint' }, 'Сейчас нет активной инвентаризации. Менеджер включает её в таблице: лист «Списки», ячейка C2.'),
+    if (containersBtn) root.append(containersBtn);
+    root.append(
+      h('p', { class: 'hint' }, 'Сейчас нет активной инвентаризации. Менеджер включает её в таблице: лист «Списки», ячейка C2.'),
       h('button', { class: 'secondary', onclick: async () => { await loadConfig(); resetTo(screenHome); go(screenInventory); } }, 'Обновить'));
     return root;
   }
@@ -3343,7 +3975,7 @@ function screenInventory() {
   });
   // Если место одно — не спрашиваем, выбираем сразу
   if (scope.locations.length > 1) root.append(h('p', { class: 'label' }, 'Где считаете?'), locBox);
-  root.append(search, body);
+  root.append(search, ...(containersBtn ? [containersBtn] : []), body);
 
   async function draw() {
     let loc = await db.get('kv', 'invLocation');
@@ -3525,18 +4157,29 @@ function screenInvCount(item, prefill = null) {
     return ml > 0 ? `${volumeText(ml / 1000)} ${volumeUnit}` : 'тара по умолчанию';
   }
   const modes = [];
+  const packAllowed = !isPiece && Number(item.packNetG) > 0;
+  // Ёмкости — общий реестр. Старый бэкенд их не знает (в config нет поля
+  // containers) — тогда режим не показываем, чтобы запись не отклонялась.
+  const containersSupported = !!(config && Array.isArray(config.containers));
   if (!isPiece) {
+    if (packAllowed) modes.push('pack');
     if (volumeAllowed) modes.push('bottle');
-    modes.push('ml');
     if (weightAllowed) modes.push('weight');
+    if (containersSupported) modes.push('container');
+    // Россыпь — всегда.
+    modes.push('loose');
   }
-  const defaultMode = isPiece ? 'qty' : (volumeAllowed && defaultL > 0 ? 'bottle' : 'ml');
+  const defaultMode = isPiece ? 'qty'
+    : (volumeAllowed && defaultL > 0 ? 'bottle' : (packAllowed ? 'pack' : 'loose'));
   const state = {
     mode: defaultMode,
     full: '',            // полных закрытых
-    open: '',            // остаток в «Бутылками» или общее количество в «В мл»
+    open: '',            // остаток в «Бутылками» или общее количество в «Россыпью»
     openMode: 'ml',      // как вводим остаток: 'ml' | 'openWeight'
     weight: '',          // «По весу», граммы (общий вес бутылки на весах)
+    packs: '',           // «В упаковке», число пачек
+    container: null,     // выбранная ёмкость (объект из реестра)
+    gross: '',           // «В ёмкости», брутто на весах, г
     volumeL: defaultL > 0 ? defaultL : null,
     volumesExpanded: false, // «ещё» для >4 объёмов
     parties: [],         // добавленные партии: {kind, volumeL, full, openMl, weight, ml}
@@ -3579,6 +4222,44 @@ function screenInvCount(item, prefill = null) {
     return 'вес тары не задан — заполните лист «Тара»: позиция и вес_пустой_г';
   }
   const fmtIn = v => (v === null || v === undefined ? '' : String(v).replace('.', ','));
+
+  /** «Россыпью» для граммов, «В мл» для миллилитров: это прямой ввод без тары. */
+  const looseLabel = () => (item.unit === 'г' ? 'Россыпью' : `В ${item.unit}`);
+  /** Итог текущей ёмкости: {has, gross, tare, netG, net, error}. */
+  function draftContainer() {
+    return containerNetCalc(item, state.container, state.gross);
+  }
+  /** Как показать ёмкость в строке итога: «банка №3». */
+  function draftContainerName() {
+    return state.container ? containerShort(state.container) : 'ёмкость';
+  }
+  /** Быстрое добавление ёмкости прямо из подсчёта → сразу выбрать её. */
+  async function quickAddContainer() {
+    const list = await containersAll();
+    openContainerQuickAdd({
+      item,
+      list,
+      onCreated: c => {
+        state.container = c;
+        state.mode = 'container';
+        drawFields();
+        update();
+        toast(c.weightG > 0 ? `Ёмкость №${c.code} выбрана` : `Ёмкость №${c.code}: вес не задан`);
+      },
+    });
+  }
+  /** Выбор из реестра: сверху недавние и уже бравшиеся для этой позиции. */
+  function pickContainerFromRegistry() {
+    openContainerPicker({
+      item,
+      onPick: c => {
+        state.container = c;
+        state.mode = 'container';
+        drawFields();
+        update();
+      },
+    });
+  }
   function applyVoice(p) {
     if (!p) return;
     if (p.full !== null && p.full !== undefined) state.full = fmtIn(p.full);
@@ -3601,8 +4282,14 @@ function screenInvCount(item, prefill = null) {
     return { has: true, w, ml: Math.round((w - t.tare) / t.density), tare: t.tare, error: '' };
   }
 
-  // ---- Партии: одна позиция может быть в бутылках разного объёма.
-  const partiesAllowed = () => !isPiece && item.unit !== 'г' && state.mode !== 'ml' && volumeAllowed;
+  // ---- Партии: одна позиция может быть в бутылках разного объёма
+  //      и в нескольких ёмкостях (сколько ёмкостей — столько партий).
+  const partiesAllowed = () => {
+    if (isPiece) return false;
+    if (state.mode === 'container') return true;
+    if (state.mode === 'pack' || state.mode === 'loose') return false;
+    return item.unit !== 'г' && volumeAllowed;
+  };
   function partyVolumeMl(p) {
     const v = p && Number(p.volumeL);
     if (v > 0) return Math.round(v * 1000);
@@ -3617,6 +4304,7 @@ function screenInvCount(item, prefill = null) {
   }
   function partyMl(p) {
     if (!p) return 0;
+    if (p.kind === 'container') return Number(p.net) || 0;
     if (p.kind === 'weight') return partyMeasuredMl(p);
     let ml = (Number(p.full) || 0) * partyVolumeMl(p);
     if (p.openMl !== null && p.openMl !== undefined) ml += Number(p.openMl) || 0;
@@ -3626,6 +4314,20 @@ function screenInvCount(item, prefill = null) {
   /** Текущий ввод как партия (ещё не добавленный в список). */
   function draftParty() {
     if (!partiesAllowed()) return { party: null, error: '' };
+    if (state.mode === 'container') {
+      if (!state.container) return { party: null, error: '' };
+      if (state.gross === '') return { party: null, error: '' };
+      const c = draftContainer();
+      if (c.error) return { party: null, error: c.error };
+      if (!c.has) return { party: null, error: '' };
+      return {
+        party: {
+          kind: 'container', container: state.container.code, containerName: state.container.name,
+          gross: c.gross, tare: c.tare, net: c.net, netG: c.netG, ml: c.net,
+        },
+        error: '',
+      };
+    }
     if (state.mode === 'weight') {
       if (state.weight === '') return { party: null, error: '' };
       const c = weightCalc();
@@ -3658,10 +4360,15 @@ function screenInvCount(item, prefill = null) {
     const total = partiesTotalMl();
     const anyWeight = state.mode === 'weight' ||
       (state.mode === 'bottle' && state.openMode === 'openWeight') ||
-      state.parties.some(p => p.kind === 'weight' || p.weight !== null);
-    return anyWeight ? Math.round(total) : total;
+      state.parties.some(p => p.kind === 'weight' || (p.kind !== 'container' && p.weight !== null));
+    const anyContainer = state.mode === 'container' || state.parties.some(p => p.kind === 'container');
+    if (anyWeight) return Math.round(total);
+    return anyContainer ? Math.round(total * 10) / 10 : total;
   }
   function partyLabel(p) {
+    if (p.kind === 'container') {
+      return `№${p.container}: ${fmtNum(p.gross)} − ${fmtNum(p.tare)} = ${fmtNum(p.net)} ${item.unit}`;
+    }
     const vol = p && Number(p.volumeL) > 0
       ? `${volumeText(p.volumeL)} ${volumeUnit}` : 'любой объём';
     if (p.kind === 'weight') return `${vol} × ${fmtNum(Math.round(partyMl(p)))} мл`;
@@ -3687,6 +4394,57 @@ function screenInvCount(item, prefill = null) {
     if (isPiece) {
       const n = state.full === '' ? 0 : parseQty(state.full);
       totalEl.textContent = `Итого: ${fmtNum(isFinite(n) ? n : 0)} шт`;
+      return;
+    }
+    if (state.mode === 'pack') {
+      const packs = state.packs === '' ? null : parseQty(state.packs);
+      const c = packNetCalc(item, state.packs);
+      if (state.packs !== '' && !isFinite(packs)) {
+        totalEl.replaceChildren('Проверьте число пачек', h('span', { class: 'total-calc' }, 'Впишите число без букв'));
+        return;
+      }
+      if (state.packs !== '' && c.error) {
+        totalEl.replaceChildren('Проверьте число пачек', h('span', { class: 'total-calc' }, c.error));
+        return;
+      }
+      const total = state.packs === '' ? 0 : (c.net === null ? 0 : c.net);
+      const line = state.packs === ''
+        ? `1 пачка = ${fmtNum(item.packNetG)} г`
+        : item.unit === 'мл'
+          ? `${fmtNum(packs)} × ${fmtNum(c.netG)} г = ${fmtNum(c.net)} мл`
+          : `${fmtNum(packs)} × ${fmtNum(c.netG)} г = ${fmtNum(c.net)} г`;
+      totalEl.replaceChildren(`Итого: ${fmtNum(total)} ${item.unit}`,
+        h('span', { class: 'total-calc' }, line));
+      return;
+    }
+    if (state.mode === 'container') {
+      const total = partiesTotalDisplay();
+      const partyLine = state.parties.length
+        ? ` · партии: ${state.parties.map(partyLabel).join(' + ')}` : '';
+      if (state.container && !(Number(state.container.weightG) > 0)) {
+        totalEl.replaceChildren('Вес ёмкости не задан', h('span', { class: 'total-calc' },
+          `У ёмкости №${state.container.code} пустой вес — вычитать нечего. Взвесьте её или считайте «${looseLabel()}».`));
+        return;
+      }
+      const d = draftContainer();
+      if (state.gross !== '' && d.error) {
+        totalEl.replaceChildren('Проверьте вес', h('span', { class: 'total-calc' }, d.error));
+        return;
+      }
+      if (!state.container || state.gross === '') {
+        const hint = state.container
+          ? `Введите брутто: ${containerShort(state.container)} весит ${fmtNum(state.container.weightG)} г`
+          : 'Выберите ёмкость из реестра или добавьте новую';
+        totalEl.replaceChildren(`Итого: ${fmtNum(total)} ${item.unit}`,
+          h('span', { class: 'total-calc' }, hint + partyLine));
+        return;
+      }
+      const calcLine = item.unit === 'мл'
+        ? `${fmtNum(d.gross)} г − ${fmtNum(d.tare)} г (${draftContainerName()}) = ` +
+          `${fmtNum(d.netG)} г ÷ ${densityText(d.density)} = ${fmtNum(d.net)} мл`
+        : `${fmtNum(d.gross)} г − ${fmtNum(d.tare)} г (${draftContainerName()}) = ${fmtNum(d.net)} г`;
+      totalEl.replaceChildren(`Итого: ${fmtNum(total)} ${item.unit}`,
+        h('span', { class: 'total-calc' }, calcLine + partyLine));
       return;
     }
     if (state.mode === 'weight') {
@@ -3718,7 +4476,7 @@ function screenInvCount(item, prefill = null) {
     const full = state.full === '' ? 0 : parseQty(state.full);
     const open = state.open === '' ? null : parseQty(state.open);
     if (!(full >= 0) || (open !== null && !(open >= 0))) { totalEl.textContent = 'Проверьте цифры'; return; }
-    if (state.mode === 'ml') {
+    if (state.mode === 'loose') {
       totalEl.replaceChildren(`Итого: ${fmtNum(open === null ? 0 : open)} ${item.unit}`);
       return;
     }
@@ -3743,9 +4501,12 @@ function screenInvCount(item, prefill = null) {
       add.length ? h('span', { class: 'total-calc' }, add.join(' + ')) : null);
   }
 
-  // ---- Способ подсчёта: Бутылками / В мл / По весу
+  // ---- Способ подсчёта: только применимые к позиции
   const modeBox = h('div', { class: 'chips inv-modes' });
-  const modeLabel = { bottle: 'Бутылками', ml: `В ${item.unit}`, weight: 'По весу' };
+  const modeLabel = {
+    pack: 'В упаковке', container: 'В ёмкости',
+    bottle: 'Бутылками', weight: 'По весу', loose: looseLabel(),
+  };
   function drawModeChips() {
     modeBox.replaceChildren(...modes.map(m => h('button', {
       class: 'chip' + (state.mode === m ? ' on' : ''),
@@ -3763,7 +4524,12 @@ function screenInvCount(item, prefill = null) {
   const openLabel = h('p', { class: 'label' });
   const subModeBox = h('div', { class: 'chips inv-open-modes' });
   function drawOpenLabel() {
-    if (state.mode === 'ml') { openLabel.textContent = `Количество, ${item.unit}`; return; }
+    if (state.mode === 'loose') {
+      openLabel.textContent = item.unit === 'г'
+        ? 'Вес нетто, г (взвесили в пакете или лётке)'
+        : `Количество, ${item.unit}`;
+      return;
+    }
     openLabel.textContent = byBottle()
       ? (state.openMode === 'ml' ? `Открытая: остаток, ${item.unit}` : 'Открытая: вес на весах вместе с бутылкой, г')
       : `Количество, ${item.unit}`;
@@ -3772,6 +4538,76 @@ function screenInvCount(item, prefill = null) {
     subModeBox.replaceChildren(
       h('button', { class: 'chip' + (state.openMode === 'ml' ? ' on' : ''), onclick: () => { state.openMode = 'ml'; drawFields(); update(); } }, `В ${item.unit}`),
       canWeighOpenNow() ? h('button', { class: 'chip' + (state.openMode === 'openWeight' ? ' on' : ''), onclick: () => { state.openMode = 'openWeight'; drawFields(); update(); } }, 'Весом') : null);
+  }
+
+  // ---- «В упаковке»: пачек × нетто. Весы не нужны.
+  const packInput = h('input', {
+    type: 'text', inputmode: 'decimal', placeholder: '0', class: 'qty big inv-packs',
+    value: state.packs, oninput: e => { state.packs = e.target.value; update(); },
+  });
+  const packStepper = h('div', { class: 'stepper' },
+    h('button', { class: 'secondary', onclick: () => { const n = Math.max(0, (parseQty(state.packs) || 0) - 1); state.packs = String(n); packInput.value = n; update(); } }, '−'),
+    packInput,
+    h('button', { class: 'secondary', onclick: () => { const n = (parseQty(state.packs) || 0) + 1; state.packs = String(n); packInput.value = n; update(); } }, '+'));
+  const packHint = h('p', { class: 'muted inv-pack-hint' });
+
+  // ---- «В ёмкости»: выбор из реестра + брутто → (брутто − вес ёмкости)
+  const containerPickBtn = h('button', { class: 'secondary inv-container-pick' });
+  const containerNewBtn = h('button', { class: 'secondary inv-container-new' }, '+ Новая ёмкость');
+  const grossInput = h('input', {
+    type: 'text', inputmode: 'decimal', placeholder: '0', class: 'qty big inv-gross',
+    value: state.gross, oninput: e => { state.gross = e.target.value; update(); },
+  });
+  const containerInfo = h('p', { class: 'muted inv-container-info' });
+  const containerNoWeight = h('div', { class: 'inv-container-noweight' });
+  const toLooseBtn = h('button', {
+    class: 'secondary',
+    onclick: () => {
+      state.mode = 'loose';
+      state.gross = '';
+      grossInput.value = '';
+      state.open = '';
+      openInput.value = '';
+      drawFields();
+      update();
+      toast('Считаем россыпью: вес нетто без вычитания тары');
+    },
+  }, 'Считать «Россыпью»');
+  containerPickBtn.addEventListener('click', pickContainerFromRegistry);
+  containerNewBtn.addEventListener('click', quickAddContainer);
+  function drawContainerPick() {
+    if (!state.container) {
+      containerPickBtn.textContent = 'Выбрать ёмкость';
+      containerPickBtn.classList.remove('on');
+      return;
+    }
+    containerPickBtn.textContent = `${containerShort(state.container)} · ${containerWeightText(state.container)}`;
+    containerPickBtn.classList.toggle('on', Number(state.container.weightG) > 0);
+  }
+  function drawContainerInfo() {
+    const c = state.container;
+    const d = draftContainer();
+    if (!c) {
+      containerInfo.textContent = '';
+      containerNoWeight.replaceChildren();
+      return;
+    }
+    const noWeight = !(Number(c.weightG) > 0);
+    containerNoWeight.replaceChildren(...(noWeight ? [
+      h('p', { class: 'hint left bad' },
+        `У ёмкости №${c.code} не задан вес пустой — вычитать нечего, ноль не подставляем. ` +
+        'Взвесьте ёмкость или считайте россыпью.'),
+      toLooseBtn,
+    ] : []));
+    if (noWeight) { containerInfo.textContent = ''; return; }
+    if (state.gross === '') {
+      containerInfo.textContent = `${containerShort(c)}: ${fmtNum(c.weightG)} г пустая. Введите брутто.`;
+      return;
+    }
+    if (d.error) { containerInfo.textContent = d.error; return; }
+    containerInfo.textContent = item.unit === 'мл'
+      ? `${fmtNum(d.gross)} г − ${fmtNum(d.tare)} г (${containerShort(c)}) = ${fmtNum(d.netG)} г ÷ ${densityText(d.density)} = ${fmtNum(d.net)} мл`
+      : `${fmtNum(d.gross)} г − ${fmtNum(d.tare)} г (${containerShort(c)}) = ${fmtNum(d.net)} г`;
   }
 
   // ---- Объём закрытой бутылки: 1 / 0,7 / 0,5 (+ значение из Описи, если другое)
@@ -3883,9 +4719,16 @@ function screenInvCount(item, prefill = null) {
   addPartyBtn.addEventListener('click', () => {
     const d = draftParty();
     if (d.error) return toast(d.error, 'bad');
-    if (!d.party) return toast('Введите количество для партии', 'bad');
+    if (!d.party) {
+      return toast(state.mode === 'container' ? 'Выберите ёмкость и введите брутто' : 'Введите количество для партии', 'bad');
+    }
     state.parties.push(d.party);
-    if (state.mode === 'weight') {
+    if (state.mode === 'container') {
+      // Следующая банка — следующий номер: чистим выбор и брутто.
+      state.gross = '';
+      grossInput.value = '';
+      state.container = null;
+    } else if (state.mode === 'weight') {
       state.weight = '';
       weightInput.value = '';
     } else {
@@ -3902,7 +4745,8 @@ function screenInvCount(item, prefill = null) {
     addPartyBtn.classList.toggle('hidden', !allowed);
     const has = allowed && state.parties.length > 0;
     partiesBox.classList.toggle('hidden', !has);
-    addPartyBtn.textContent = state.mode === 'weight' ? 'Добавить по весу' : 'Добавить партию';
+    addPartyBtn.textContent = state.mode === 'container' ? 'Добавить ёмкость'
+      : (state.mode === 'weight' ? 'Добавить по весу' : 'Добавить партию');
     if (!allowed) return;
     if (has) {
       partiesList.replaceChildren(...state.parties.map((p, i) => h('div', { class: 'inv-party' },
@@ -3924,38 +4768,49 @@ function screenInvCount(item, prefill = null) {
     const kids = [];
     if (isPiece) {
       kids.push(h('p', { class: 'label' }, 'Количество, шт'), stepper);
-    } else if (state.mode === 'bottle') {
-      if (modes.length > 1) kids.push(modeBox);
-      if (volumeAllowed) kids.push(volLabel, volBox, volHint, defaultTareHint);
-      if (byBottle()) kids.push(h('p', { class: 'label' }, 'Полных (закрытых)'), stepper);
-      if (canWeighOpenNow()) kids.push(subModeBox);
-      kids.push(openLabel, openInput);
-      if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
-    } else if (state.mode === 'ml') {
-      if (modes.length > 1) kids.push(modeBox);
-      if (!isPiece && allVolumeMl.length === 0) kids.push(noVolumeHint);
-      kids.push(openLabel, openInput);
     } else {
-      // Объём в режиме веса тоже выбирается: у 0,5 / 0,7 / 1,0 своя тара.
       kids.push(modeBox);
-      if (volumeAllowed) kids.push(volLabel, volBox, volHint, defaultTareHint);
-      const t = tareValues();
-      weightInput.disabled = !(t.tare > 0 && t.density > 0);
-      weightInput.placeholder = weightInput.disabled ? '—' : '0';
-      kids.push(weightLabel, weightInput, weightInfo);
-      if (!(t.tare > 0)) {
-        weightHint.textContent = missingTareText();
-        kids.push(weightHint);
-      } else if (!(t.density > 0)) {
-        densityHint.textContent = t.warn ||
-          'Плотность не задана — впишите «плотность_вручную» или заполните объём, вес полной и вес пустой в лист «Тара».';
-        kids.push(densityHint);
-      } else if (t.warn) {
-        // Плотность есть, но данные стоит проверить (например, перепутаны C и F).
-        densityHint.textContent = t.warn;
-        kids.push(densityHint);
+      if (state.mode === 'pack') {
+        packHint.textContent = `1 пачка = ${fmtNum(item.packNetG)} г` +
+          (item.unit === 'мл' && Number(item.density) > 0 ? ` · плотность ${densityText(item.density)}` : '');
+        kids.push(h('p', { class: 'label' }, 'Пачек (упаковок)'), packStepper, packHint);
+      } else if (state.mode === 'container') {
+        drawContainerPick();
+        drawContainerInfo();
+        kids.push(h('p', { class: 'label' }, 'Ёмкость'), containerPickBtn, containerNewBtn,
+          containerNoWeight,
+          h('p', { class: 'label' }, 'Брутто на весах, г'), grossInput, containerInfo);
+        if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
+      } else if (state.mode === 'bottle') {
+        if (volumeAllowed) kids.push(volLabel, volBox, volHint, defaultTareHint);
+        if (byBottle()) kids.push(h('p', { class: 'label' }, 'Полных (закрытых)'), stepper);
+        if (canWeighOpenNow()) kids.push(subModeBox);
+        kids.push(openLabel, openInput);
+        if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
+      } else if (state.mode === 'loose') {
+        if (item.unit !== 'г' && allVolumeMl.length === 0) kids.push(noVolumeHint);
+        kids.push(openLabel, openInput);
+      } else {
+        // «По весу»: объём тоже выбирается — у 0,5 / 0,7 / 1,0 своя тара.
+        if (volumeAllowed) kids.push(volLabel, volBox, volHint, defaultTareHint);
+        const t = tareValues();
+        weightInput.disabled = !(t.tare > 0 && t.density > 0);
+        weightInput.placeholder = weightInput.disabled ? '—' : '0';
+        kids.push(weightLabel, weightInput, weightInfo);
+        if (!(t.tare > 0)) {
+          weightHint.textContent = missingTareText();
+          kids.push(weightHint);
+        } else if (!(t.density > 0)) {
+          densityHint.textContent = t.warn ||
+            'Плотность не задана — впишите «плотность_вручную» или заполните объём, вес полной и вес пустой в лист «Тара».';
+          kids.push(densityHint);
+        } else if (t.warn) {
+          // Плотность есть, но данные стоит проверить (например, перепутаны C и F).
+          densityHint.textContent = t.warn;
+          kids.push(densityHint);
+        }
+        if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
       }
-      if (partiesAllowed()) kids.push(addPartyBtn, partiesBox);
     }
     fields.replaceChildren(...kids);
     drawModeChips();
@@ -3974,6 +4829,7 @@ function screenInvCount(item, prefill = null) {
     const common = {
       type: 'inventory', name: session.name, pin: session.pin,
       session: config.inventory.active, location: loc, category: item.category, kind: item.kind, item: item.name,
+      unit: item.unit,
       comment: comment.value.trim(),
     };
     const done = () => { toast('Записано'); back(); };
@@ -3984,7 +4840,38 @@ function screenInvCount(item, prefill = null) {
       const n = parseQty(state.full);
       if (!(n >= 0) || !Number.isInteger(n)) return toast('Количество — целое число', 'bad');
       saveBtn.disabled = true;
-      await enqueue({ ...common, full: n, openMl: null, weight: null, volumeL: null });
+      await enqueue({ ...common, mode: 'шт', full: n, openMl: null, weight: null, volumeL: null });
+      return done();
+    }
+
+    if (state.mode === 'pack') {
+      if (state.packs === '') return toast('Введите число пачек (можно 0)', 'bad');
+      const packs = parseQty(state.packs);
+      if (!(packs >= 0)) return toast('Число пачек — не отрицательное', 'bad');
+      const c = packNetCalc(item, state.packs);
+      if (c.error) return toast(c.error, 'bad');
+      saveBtn.disabled = true;
+      await enqueue({
+        ...common, mode: 'упаковка', packs, packNetG: item.packNetG,
+        full: 0, openMl: null, weight: null, volumeL: null,
+      });
+      return done();
+    }
+
+    if (state.mode === 'container') {
+      // Если партии уже добавлены, выбранная ёмкость не обязательна: их и пишем.
+      const cp = collectPartiesForSave();
+      if (cp.error) return toast(cp.error, 'bad');
+      if (!cp.parties.length) {
+        return toast(state.container
+          ? 'Введите брутто и добавьте ёмкость'
+          : 'Выберите ёмкость', 'bad');
+      }
+      saveBtn.disabled = true;
+      await enqueue({
+        ...common, mode: 'ёмкость', full: 0, openMl: null, weight: null, volumeL: null,
+        parties: cp.parties,
+      });
       return done();
     }
 
@@ -3994,7 +4881,7 @@ function screenInvCount(item, prefill = null) {
         if (cp.error) return toast(cp.error, 'bad');
         if (!cp.parties.length) return toast('Добавьте партию', 'bad');
         saveBtn.disabled = true;
-        await enqueue({ ...common, full: 0, openMl: null, weight: null, volumeL: null, parties: cp.parties });
+        await enqueue({ ...common, mode: 'вес', full: 0, openMl: null, weight: null, volumeL: null, parties: cp.parties });
         return done();
       }
       const t = tareValues();
@@ -4008,7 +4895,7 @@ function screenInvCount(item, prefill = null) {
       if (c.error) return toast(c.error, 'bad');
       saveBtn.disabled = true;
       await enqueue({
-        ...common, full: 0, openMl: null, weight: c.w,
+        ...common, mode: 'вес', full: 0, openMl: null, weight: c.w,
         // Объём — чтобы сервер взял тару именно этого объёма.
         volumeL: volumeAllowed && state.volumeL ? state.volumeL : null,
         density: Math.round(t.density * 1000) / 1000, densitySource: t.source, measuredMl: c.ml,
@@ -4018,11 +4905,14 @@ function screenInvCount(item, prefill = null) {
 
     const full = state.full === '' ? 0 : parseQty(state.full);
     const open = state.open === '' ? null : parseQty(state.open);
-    if (state.mode === 'ml') {
+    if (state.mode === 'loose') {
       if (open === null) return toast('Введите количество', 'bad');
       if (!(open >= 0)) return toast('Проверьте количество', 'bad');
       saveBtn.disabled = true;
-      await enqueue({ ...common, full: 0, openMl: open, weight: null, volumeL: null });
+      await enqueue({
+        ...common, mode: item.unit === 'г' ? 'россыпь' : 'мл',
+        full: 0, openMl: open, weight: null, volumeL: null,
+      });
       return done();
     }
 
@@ -4031,7 +4921,7 @@ function screenInvCount(item, prefill = null) {
       if (cp.error) return toast(cp.error, 'bad');
       if (!cp.parties.length) return toast('Добавьте партию', 'bad');
       saveBtn.disabled = true;
-      await enqueue({ ...common, full: 0, openMl: null, weight: null, volumeL: null, parties: cp.parties });
+      await enqueue({ ...common, mode: 'бутылки', full: 0, openMl: null, weight: null, volumeL: null, parties: cp.parties });
       return done();
     }
 
@@ -4044,7 +4934,7 @@ function screenInvCount(item, prefill = null) {
     }
     saveBtn.disabled = true;
     await enqueue({
-      ...common, full,
+      ...common, mode: 'бутылки', full,
       volumeL: byBottle() ? state.volumeL : null,
       openMl: state.openMode === 'ml' ? open : null,
       weight: state.openMode === 'openWeight' ? open : null,
@@ -4067,6 +4957,7 @@ function screenInvCount(item, prefill = null) {
   root.append(
     h('p', { class: 'muted' }, [item.category, item.kind,
       defaultL > 0 ? `бутылка ${volumeText(defaultL)} ${volumeUnit}` : '',
+      item.packNetG > 0 ? `упаковка ${fmtNum(item.packNetG)} г` : '',
       item.noVolume === true ? 'объём не применяется' : ''].filter(Boolean).join(' · ')),
     heardBox, voiceAgain, fields,
     totalEl, comment, saveBtn,
@@ -4075,6 +4966,8 @@ function screenInvCount(item, prefill = null) {
   update();
   if (!prefill) setTimeout(() => {
     if (state.mode === 'weight') weightInput.focus();
+    else if (state.mode === 'pack') packInput.focus();
+    else if (state.mode === 'container') grossInput.focus();
     else if (isPiece || byBottle()) fullInput.focus();
     else openInput.focus();
   }, 50);
@@ -5871,6 +6764,7 @@ function describe(r) {
     return `Переработка · ${r.act} · ${first ? first.qty + ' ' + first.unit : ''} → ${r.pending ? '⏳ выход позже' : res ? res.qty + ' ' + res.unit : ''}`;
   }
   if (r.type === 'processingClose') return `Закрытие акта · ${r.act} · выход ${r.qty} ${r.unit}`;
+  if (r.type === 'container') return `Ёмкость · №${r.code}${r.containerName ? ' · ' + r.containerName : ''}`;
   if (r.type === 'inventory') return `Инвентаризация · ${r.location} · ${r.item} · ${invSummary(r)}`;
   return r.type;
 }

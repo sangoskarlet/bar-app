@@ -224,6 +224,8 @@ textarea { margin-top: 16px; resize: vertical; }
 .inv-weight-info.warn { color: #d9a441; }
 .inv-weight-info.bad { color: var(--bad); }
 .inv-weight-hint { margin: 10px 0 8px; }
+/* Куда вписывать вес тары: одна строка, не блокирует ввод */
+.inv-tare-hint { margin: 4px 0 8px; font-size: 13px; line-height: 1.35; }
 .inv-add-party { margin-top: 10px; }
 .inv-parties { margin-top: 10px; }
 .inv-party-list { display: grid; gap: 6px; margin-top: 6px; }
@@ -996,6 +998,7 @@ textarea { margin-top: 16px; resize: vertical; }
 
 .cont-picker-top { display: flex; flex-direction: column; gap: 8px; padding: 4px 12px 10px; }
 .cont-types-picker { margin: 0; }
+.cont-picker-hint { color: var(--muted); margin: 0; padding: 0 12px 8px; font-size: 13px; line-height: 1.35; }
 .cont-new-inline { margin-top: 2px; }
 .cont-pick { align-items: center; text-align: left; }
 .cont-pick-noweight { border-color: var(--wait); }

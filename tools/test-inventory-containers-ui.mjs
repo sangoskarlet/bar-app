@@ -305,6 +305,8 @@ async function main() {
     await waitFor('document.querySelector(".overlay .cont-pick")', 15000, 'список ёмкостей');
     const pickerText = await evaluate('(document.querySelector(".overlay .sheet") || {}).innerText || ""');
     assert(/Все ёмкости/i.test(pickerText), 'в списке есть раздел «Все ёмкости»');
+    assert(/Вес банки задаётся в листе «Ёмкости \(банки, гастро\)»/.test(norm(pickerText)),
+      'подсказка, где задаётся вес банки: ' + norm(pickerText).slice(0, 300));
     assert(/вес не задан/.test(pickerText), 'ёмкость без веса помечена: ' + norm(pickerText).slice(0, 300));
     // Поиск по номеру и фильтр по типу
     await setValue('.overlay .cont-picker-top input.search', 'гастро');
@@ -508,7 +510,7 @@ async function main() {
     assert(labelsOk.num > 40, 'кегль номера крупный: ' + labelsOk.num);
 
     // =================================================================
-    //  6. Лист «Ёмкости» (макет по проверенной схеме: живой таблицы нет)
+    //  6. Лист «Ёмкости (банки, гастро)» (макет по проверенной схеме)
     // =================================================================
     const sheetHtml = (title, headers, rows, widths) => `<!doctype html><meta charset="utf-8">
       <style>
@@ -527,7 +529,7 @@ async function main() {
       <div class="bar">${title}</div>
       <table><thead><tr>${headers.map((h, i) => `<th style="min-width:${widths[i] || 60}px">${h}</th>`).join('')}</tr></thead>
       <tbody>${rows.map(r => `<tr>${r.map(c => c).join('')}</tr>`).join('')}</tbody></table>
-      <p class="note">Макет по схеме, которую создаёт setupContainers(): живой лист появится после деплоя.</p>`;
+      <p class="note">Макет по схеме, которую создаёт setupContainers(): лист «Ёмкости (банки, гастро)».</p>`;
     const td = (v, cls) => `<td${cls ? ` class="${cls}"` : ''}>${v}</td>`;
 
     const contRows = [
@@ -538,7 +540,7 @@ async function main() {
       [td('3'), td('Дубль кода'), td('банка'), td('999', 'num'), td('500', 'num'), td(''), td('код повторяется', 'dup'), td('да', 'on')],
       [td('20'), td('Банка выключенная'), td('банка'), td('300', 'num'), td('500', 'num'), td(''), td(''), td('нет', 'off')],
     ];
-    const html = sheetHtml('Ёмкости',
+    const html = sheetHtml('Ёмкости (банки, гастро)',
       ['код', 'название', 'тип', 'вес_г', 'объём_мл', 'фото', 'заметка', 'активен'],
       contRows, [50, 220, 100, 70, 80, 60, 150, 80]);
     await send('Emulation.setDeviceMetricsOverride', {

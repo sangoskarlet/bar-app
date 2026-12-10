@@ -3164,10 +3164,17 @@ function packNetCalc(item, packsText) {
   }
   const packs = parseQty(packsText);
   if (!isFinite(packs)) return { has: true, error: 'Впишите число пачек', netG };
-  const net = item.unit === 'мл'
-    ? (Number(item.density) > 0 ? Math.round((packs * netG / Number(item.density)) * 10) / 10 : null)
-    : Math.round(packs * netG * 10) / 10;
-  return { has: true, error: '', packs, netG, net };
+  if (item.unit === 'мл') {
+    const d = Number(item.density) || 0;
+    if (!(d > 0)) {
+      return {
+        has: true, packs, netG, net: null,
+        error: 'Нет плотности: упаковка даёт граммы, а позиция в мл — впишите «плотность_вручную» в «Тару»',
+      };
+    }
+    return { has: true, error: '', packs, netG, net: Math.round((packs * netG / d) * 10) / 10 };
+  }
+  return { has: true, error: '', packs, netG, net: Math.round(packs * netG * 10) / 10 };
 }
 
 // ---------------------------------------------------------------------

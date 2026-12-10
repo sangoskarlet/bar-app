@@ -930,8 +930,9 @@ test('setupTare: пустой лист старой схемы пересоби�
     ['Тара', TARE_OLD_HEADERS, []],
   ]);
   const msg = sandbox.setupTare();
-  const tara = state.ss.getSheetByName('Тара');
+  const tara = state.ss.getSheetByName('Тара бутылок');
   const cnt = state.ss.getSheetByName('Подсчёт');
+  assert.ok(tara, 'лист создан под новым именем');
   assert.equal(tara.get(1, 1), 'позиция');
   assert.equal(tara.get(1, 2), 'объём_мл');
   assert.equal(tara.get(1, 3), 'вес_пустой_г');
@@ -948,7 +949,7 @@ test('setupTare: пустой лист старой схемы пересоби�
   // Повторный запуск ничего не ломает и не дублирует.
   const again = sandbox.setupTare();
   assert.match(again, /уже были/);
-  assert.equal(state.ss.getSheetByName('Тара').get(1, 3), 'вес_пустой_г');
+  assert.equal(state.ss.getSheetByName('Тара бутылок').get(1, 3), 'вес_пустой_г');
 });
 
 test('setupTare: пустые строки с FALSE в «активен» не мешают пересборке', () => {
@@ -964,7 +965,8 @@ test('setupTare: пустые строки с FALSE в «активен» не �
     ]],
   ]);
   sandbox.setupTare();
-  const tara = state.ss.getSheetByName('Тара');
+  const tara = state.ss.getSheetByName('Тара бутылок');
+  assert.ok(tara, 'лист создан под новым именем');
   assert.equal(tara.get(1, 3), 'вес_пустой_г', 'шапка пересобрана под A–F');
   assert.equal(tara.get(1, 5), 'активен');
   assert.equal(tara.get(1, 6), 'вес_полной_г');

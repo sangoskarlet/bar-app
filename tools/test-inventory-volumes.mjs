@@ -175,7 +175,7 @@ async function main() {
       text: (c.textContent || '').trim(), on: c.classList.contains('on'),
     })),
     modeChips: [...document.querySelectorAll('.screen .inv-modes .chip')].map(c => (c.textContent || '').trim()),
-    hint: [...document.querySelectorAll('.screen .hint, .screen .inv-volume-hint, .screen .inv-no-volume, .screen .inv-default-tare')]
+    hint: [...document.querySelectorAll('.screen .hint, .screen .inv-volume-hint, .screen .inv-no-volume, .screen .inv-default-tare, .screen .inv-tare-hint')]
       .map(e => (e.textContent || '').trim()).join(' | '),
     weightInfo: ((document.querySelector('.screen .inv-weight-info') || {}).textContent || ''),
     weightDisabled: !!((document.querySelector('.screen .inv-weight') || {}).disabled),
@@ -229,11 +229,14 @@ async function main() {
     await clickByText('.screen .inv-modes .chip', 'По весу');
     s = await readScreen();
     assert(norm(s.weightInfo).includes('тара 520 г (1 л)'), 'тара 1 л: ' + norm(s.weightInfo));
+    assert(norm(s.hint).includes('Вес пустой бутылки — в листе «Тара бутылок»'),
+      'подсказка, где вес пустой бутылки: ' + norm(s.hint));
     await clickByText('.screen .inv-volume .chip', '0,75 л');
     s = await readScreen();
     assert(norm(s.weightInfo).includes('тара 430 г (0,75 л)'), 'тара 0,75: ' + norm(s.weightInfo));
     assert(norm(s.weightInfo).includes('плотность 0,94'), 'ρ 0,75: ' + norm(s.weightInfo));
     await shot('12-app-two-volumes.png');
+    await shot('20-app-tare-hint.png');
 
     // ---- 1б. Живой кейс владельца: в строке 0,75 л перепутаны C и F.
     // Тара — 489 (меньшее), ρ (1170 − 489) / 750 = 0,908; вес 1170 → 750 мл.
@@ -266,7 +269,7 @@ async function main() {
     s = await readScreen();
     assert(norm(s.weightInfo).includes('тара по умолчанию: 400 г'),
       '通用-строка подписана: ' + norm(s.weightInfo));
-    assert(norm(s.hint).includes('Для 1 л своей строки в «Таре» нет'),
+    assert(norm(s.hint).includes('Для 1 л своей строки в «Тара бутылок» нет'),
       'подсказка про тару по умолчанию: ' + norm(s.hint));
     await shot('16-app-default-tare.png');
     await clickByText('.screen .inv-volume .chip', '0,75 л');
@@ -274,7 +277,7 @@ async function main() {
     assert(norm(s.weightInfo).includes('тара 430 г (0,75 л)'),
       '0,75 из «0,75 л»/«750 мл»/749,9: ' + norm(s.weightInfo));
     assert(norm(s.weightInfo).includes('плотность 0,94'), 'ρ 0,75: ' + norm(s.weightInfo));
-    assert(!norm(s.hint).includes('своей строки в «Таре» нет'),
+    assert(!norm(s.hint).includes('своей строки в «Тара бутылок» нет'),
       'для 0,75 своя строка — подсказка про умолчание не нужна: ' + norm(s.hint));
 
     // ---- 1г. В «Таре» только 1 л,通用 нет: на 0,75 вес выключен, чужая тара не берётся
@@ -335,7 +338,7 @@ async function main() {
     s = await readScreen();
     assert(norm(s.weightInfo).includes('тара по умолчанию: 430 г'),
       '通用-строка используется, но не как кнопка: ' + norm(s.weightInfo));
-    assert(norm(s.weightInfo).includes('в строке «Тары» объём не указан'),
+    assert(norm(s.weightInfo).includes('в строке «Тара бутылок» объём не указан'),
       '通用-строка подписана как тара по умолчанию: ' + norm(s.weightInfo));
 
     assert((s.errs || []).length === 0, 'ошибок JS нет: ' + JSON.stringify(s.errs));

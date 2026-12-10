@@ -432,7 +432,7 @@ async function main() {
     await clickByText('.screen .inv-modes .chip', 'По весу');
     s = await readScreen();
     assert(/нет данных о таре для 0,7 л/i.test(norm(s.body)), 'без веса тары — подсказка: ' + norm(s.body).slice(0, 200));
-    assert(/добавьте строку в лист «Тара»/i.test(norm(s.body)), 'подсказка про лист «Тара»: ' + norm(s.body).slice(0, 200));
+    assert(/добавьте строку в лист «Тара бутылок»/i.test(norm(s.body)), 'подсказка про лист «Тара бутылок»: ' + norm(s.body).slice(0, 200));
     assert(await evaluate('document.querySelector(".screen .inv-weight").disabled'), 'поле веса неактивно');
     assert(!(await evaluate('[...document.querySelectorAll(".screen button")].some(b => /Калибров/.test(b.textContent))')),
       'кнопки калибровки нет');

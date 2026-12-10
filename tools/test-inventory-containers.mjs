@@ -1,4 +1,4 @@
-﻿// =====================================================================
+// =====================================================================
 //  ЁМКОСТИ: РЕЕСТР И ТРИ СПОСОБА СЧЁТА (БЭКЕНД)
 //
 //  Проверяет серверную часть без сети и без Google (таблица-заглушка):
@@ -251,15 +251,49 @@ test('containerByCode_: первая АКТИВНАЯ запись по коду
   assert.equal(sandbox.containerByCode_(list, '99'), null);
 });
 
-test('containers_: лист создаётся сам с шапкой A–I, если его не было', () => {
+test('containers_: лист создаётся сам с новым именем «Ёмкости (банки, гастро)»', () => {
   state.ss = makeSs({ containerRows: [] });
   state.ss.sheets.delete('Ёмкости');
   const list = containersOf();
   assert.equal(list.length, 0);
-  const sh = state.ss.getSheetByName('Ёмкости');
-  assert.ok(sh, 'лист создан');
+  const sh = state.ss.getSheetByName('Ёмкости (банки, гастро)');
+  assert.ok(sh, 'лист создан под новым именем');
   assert.equal(sh.get(1, 1), 'код');
   assert.equal(sh.get(1, 9), 'ID записи');
+  state.ss = makeSs();
+});
+
+test('синонимы: старое имя «Ёмкости» читается, если нового листа нет', () => {
+  state.ss = makeSs();
+  assert.equal(containersOf().length, CONTAINER_ROWS.length);
+});
+
+test('синонимы: новый лист важнее старого, если в таблице оба', () => {
+  state.ss = makeSs();
+  const fresh = new FakeSheet('Ёмкости (банки, гастро)', CONTAINER_HEADERS,
+    [['77', 'Новая банка', 'банка', 111, 500, '', '', true, 'new']]);
+  state.ss.sheets.set(fresh.name, fresh);
+  const list = containersOf();
+  assert.equal(list.length, 1);
+  assert.equal(list[0].code, '77');
+  state.ss = makeSs();
+});
+
+test('синонимы: лист «Тара» читается, если «Тара бутылок» ещё нет', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 489, '', true, 1170]] });
+  const gin = byName('Джин Монки 47');
+  assert.equal(gin.tare, 489, 'старое имя найдено через helper');
+  state.ss = makeSs();
+});
+
+test('синонимы: лист «Тара бутылок» читается после переименования', () => {
+  state.ss = makeSs({ tareRows: [['Джин Монки 47', 700, 489, '', true, 1170]] });
+  const sh = state.ss.getSheetByName('Тара');
+  state.ss.sheets.delete('Тара');
+  sh.name = 'Тара бутылок';
+  state.ss.sheets.set(sh.name, sh);
+  const gin = byName('Джин Монки 47');
+  assert.equal(gin.tare, 489, 'новое имя найдено');
   state.ss = makeSs();
 });
 
@@ -474,8 +508,9 @@ test('быстрое добавление: дубль кода не блокир
 // =====================================================================
 //  7. setupContainers(): шапки M и W–AB, безопасный повтор
 // =====================================================================
-test('setupContainers: шапки M, W–AB и лист «Ёмкости»', () => {
+test('setupContainers: шапки M, W–AB и лист «Ёмкости (банки, гастро)»', () => {
   state.ss = makeSs({ containerRows: [] });
+  state.ss.sheets.delete('Ёмкости');
   const msg = sandbox.setupContainers();
   assert.match(msg, /Ёмкости/);
   const opt = state.ss.getSheetByName('Опись');
@@ -487,7 +522,7 @@ test('setupContainers: шапки M, W–AB и лист «Ёмкости»', () 
   assert.equal(cnt.get(1, 26), 'Тара ёмкости, г');
   assert.equal(cnt.get(1, 27), 'Нетто упаковки, г');
   assert.equal(cnt.get(1, 28), 'Пачек');
-  const sh = state.ss.getSheetByName('Ёмкости');
+  const sh = state.ss.getSheetByName('Ёмкости (банки, гастро)');
   assert.equal(sh.get(1, 1), 'код');
   assert.equal(sh.get(1, 9), 'ID записи');
 });
@@ -499,8 +534,7 @@ test('setupContainers: повторный запуск не дублирует �
   sandbox.setupContainers();
   sandbox.setupContainers();
   assert.equal(state.ss.getSheetByName('Опись').get(2, 13), 77);
-  assert.equal(state.ss.getSheetByName('Ёмкости').get(2, 2), 'моя банка');
-  assert.equal(containersOf().filter(c => c.code === '3').length, 2, 'строки не размножились');
+  assert.equal(state.ss.getSheetByName('Ёмкости').get(2, 2), 'моя банка');  assert.equal(containersOf().filter(c => c.code === '3').length, 2, 'строки не размножились');
 });
 
 // =====================================================================

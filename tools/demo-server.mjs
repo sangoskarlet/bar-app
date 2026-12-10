@@ -1,4 +1,4 @@
-// =====================================================================
+﻿// =====================================================================
 //  МОК-СЕРВЕР ТОЛЬКО ДЛЯ ЛОКАЛЬНОЙ ПРОВЕРКИ И СКРИНШОТОВ
 //
 //  Зачем: показать приложение с выключенными разделами и с парой мяты
@@ -520,6 +520,9 @@ function demoInventory() {
     { category: 'Безалкогольное', kind: 'Молочное и сыр', name: 'Сливки 11%', unit: 'мл', volume: 0, tare: 0, bottleL: 0, noVolume: true },
     { category: 'Пиво и сидр', kind: 'Разливное', name: 'Шпатен Мюнхен св', unit: 'мл', volume: 0, tare: 0, bottleL: 0, noVolume: true },
     { category: 'Продукты', kind: 'Фрукты, ягоды, зелень', name: 'Лайм', unit: 'г', volume: 0, tare: 0, bottleL: 0, noVolume: false },
+    // Чай: три способа счёта — упаковка, ёмкости и россыпь. Нетто 100 г.
+    { category: 'Продукты', kind: 'Чай и кофе', name: 'Чай чёрный листовой', unit: 'г', volume: 0, tare: 0, bottleL: 0, noVolume: false, packNetG: 100 },
+    { category: 'Продукты', kind: 'Чай и кофе', name: 'Чай зелёный развесной', unit: 'г', volume: 0, tare: 0, bottleL: 0, noVolume: false },
     { category: 'Продукты', kind: 'Заморозка', name: 'Лёд', unit: 'шт', volume: 0, tare: 0, bottleL: 0, noVolume: false },
     { category: 'Gift-shop', kind: 'CD', name: 'CD "Manifeste" Тигран Амасян', unit: 'шт', volume: 0, tare: 0, bottleL: 0, noVolume: false },
     { category: 'Gift-shop', kind: 'Книги', name: 'Книга "Джаз в Армении"', unit: 'шт', volume: 0, tare: 0, bottleL: 0, noVolume: false },
@@ -532,6 +535,35 @@ function demoInventoryMany() {
     category: 'Алкоголь', kind: 'Виски', name: 'Ром образец ' + String(i + 1).padStart(2, '0'),
     unit: 'мл', volume: 700, tare: 0, bottleL: 0.7, noVolume: false,
   })));
+}
+
+/**
+ * Демо-реестр ёмкостей. Номера как на стикерах: 3 — банка 320 г, 7 — банка
+ * 290 г (проверка вычитания), 9 — пакет без веса (предупреждение).
+ * Последняя строка повторяет код 3 — проверка подсветки дублей: в подсчёте
+ * берётся первая активная (320 г), а дубль виден в реестре.
+ * Код 20 выключен — проверка «Показать выключенные».
+ */
+function demoContainers() {
+  const c = (code, name, type, weightG, volumeMl, extra) => Object.assign({
+    code, name, type, weightG, volumeMl: volumeMl || 0, photo: '', note: '', active: true,
+  }, extra || {});
+  return [
+    c('1', 'Банка стекло 0,5 с крышкой', 'банка', 320, 500),
+    c('2', 'Банка стекло 1 л', 'банка', 540, 1000),
+    c('3', 'Банка стекло 0,5 с крышкой', 'банка', 320, 500),
+    c('4', 'Банка стекло 0,3', 'банка', 210, 300),
+    c('5', 'Гастро 1/6 нерж.', 'гастро 1/6', 180, 1000),
+    c('6', 'Гастро 1/6 пластик', 'гастро 1/6', 120, 1000),
+    c('7', 'Банка стекло 0,3', 'банка', 290, 300),
+    c('8', 'Контейнер 1 л', 'контейнер', 95, 1000),
+    c('9', 'Пакет заводской чай', 'пакет', 0, 0),
+    c('10', 'Контейнер 0,5 л', 'контейнер', 70, 500),
+    c('11', 'Пакет крафт', 'пакет', 12, 0),
+    c('17', 'Банка большая 1 л', 'банка', 540, 1000),
+    c('3', 'Банка №3 (дубль кода)', 'банка', 999, 500, { note: 'демо: вторая строка с тем же кодом' }),
+    c('20', 'Банка выключенная', 'банка', 300, 500, { active: false }),
+  ];
 }
 
 const acts = [
@@ -617,6 +649,7 @@ function config() {
       { a: 'Мята (листья)', b: 'Мята (ветки)', comment: 'демо: вычитание из общего веса' },
     ] : [],
     stopList: demoStopList(false),
+    containers: demoContainers(),
     directions: ['Кухня → Бар', 'Бар → Кухня'],
     units: ['г', 'мл', 'шт', 'кг', 'л'],
   };
@@ -732,6 +765,7 @@ const server = http.createServer((req, res) => {
       }
       const action = url.searchParams.get('action') || '';
       if (action === 'config') return json(res, config());
+      if (action === 'containers') return json(res, { ok: true, containers: demoContainers() });
       if (action === 'stopList') return json(res, demoStopList(true));
       if (action === 'openActs') return json(res, { ok: true, acts: [] });
       if (action === 'photos') return json(res, { ok: true, photos: demoPhotos() });
